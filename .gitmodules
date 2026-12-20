@@ -1,0 +1,3 @@
+[submodule "ratatui-graphics"]
+	path = ratatui-graphics
+	url = https://github.com/jfenal/ratatui-graphics.git
