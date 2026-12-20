@@ -1,0 +1,201 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+pub mod cpu;
+pub mod disk;
+pub mod mem;
+pub mod net;
+pub mod proc;
+
+use cpu::Counters;
+use disk::DiskCounters;
+use net::NetCounters;
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub cpu: cpu::CpuSample,
+    pub mem: mem::MemSample,
+    pub net: Vec<net::NetDev>,
+    pub disk: Vec<disk::DiskDev>,
+    pub procs: Vec<proc::ProcInfo>,
+    pub uptime_secs: f64,
+    pub load: [f64; 3],
+}
+
+#[derive(Default)]
+struct Prev {
+    cpus: Vec<Counters>,
+    net: Vec<(String, NetCounters)>,
+    disk: Vec<(String, DiskCounters)>,
+    procs: HashMap<u32, u64>,
+    at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Raw {
+    cpus: Vec<Counters>,
+    mem: mem::MemSample,
+    net: Vec<(String, NetCounters)>,
+    disk: Vec<(String, DiskCounters)>,
+    procs: Vec<(u32, proc::ProcRaw)>,
+    uptime: f64,
+    load: [f64; 3],
+}
+
+pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>) {
+    let hz = clk_tck();
+    let mut prev = Prev::default();
+    loop {
+        let raw = collect();
+        let snap = build(Some(&prev), &raw, hz);
+        *out.lock().expect("metrics output lock") = Some(snap);
+        prev = Prev {
+            cpus: raw.cpus,
+            net: raw.net,
+            disk: raw.disk,
+            procs: raw.procs.iter().map(|(pid, p)| (*pid, p.ticks)).collect(),
+            at: Some(Instant::now()),
+        };
+        std::thread::sleep(Duration::from_millis(interval.load(Ordering::Relaxed)));
+    }
+}
+
+fn clk_tck() -> u64 {
+    std::process::Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(100)
+}
+
+fn collect() -> Raw {
+    Raw {
+        cpus: cpu::read(),
+        mem: mem::read(),
+        net: net::read(),
+        disk: disk::read(),
+        procs: proc::read(),
+        uptime: read_uptime(),
+        load: read_loadavg(),
+    }
+}
+
+fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
+    let dt = prev
+        .and_then(|p| p.at)
+        .map(|t| t.elapsed().as_secs_f64())
+        .filter(|d| *d > 0.0)
+        .unwrap_or(1.0);
+
+    let (total, per_core) = match prev {
+        Some(p) if p.cpus.len() == raw.cpus.len() && !raw.cpus.is_empty() => {
+            let total = cpu::pct(&p.cpus[0], &raw.cpus[0]);
+            let cores: Vec<f64> = raw
+                .cpus
+                .iter()
+                .skip(1)
+                .enumerate()
+                .map(|(i, c)| p.cpus.get(i + 1).map(|pc| cpu::pct(pc, c)).unwrap_or(0.0))
+                .collect();
+            (total, cores)
+        }
+        _ => (0.0, vec![0.0; raw.cpus.len().saturating_sub(1)]),
+    };
+
+    let net: Vec<net::NetDev> = raw
+        .net
+        .iter()
+        .map(|(name, cur)| {
+            let prev_c = prev.and_then(|p| p.net.iter().find(|(n, _)| n == name)).map(|(_, c)| c);
+            match prev_c {
+                Some(pc) => net::NetDev {
+                    name: name.clone(),
+                    rx_bps: cur.rx.saturating_sub(pc.rx) as f64 / dt,
+                    tx_bps: cur.tx.saturating_sub(pc.tx) as f64 / dt,
+                },
+                None => net::NetDev {
+                    name: name.clone(),
+                    rx_bps: 0.0,
+                    tx_bps: 0.0,
+                },
+            }
+        })
+        .collect();
+
+    let disk: Vec<disk::DiskDev> = raw
+        .disk
+        .iter()
+        .map(|(name, cur)| {
+            let prev_c = prev.and_then(|p| p.disk.iter().find(|(n, _)| n == name)).map(|(_, c)| c);
+            match prev_c {
+                Some(pc) => disk::DiskDev {
+                    name: name.clone(),
+                    read_bps: cur.rsect.saturating_sub(pc.rsect) as f64 * 512.0 / dt,
+                    write_bps: cur.wsect.saturating_sub(pc.wsect) as f64 * 512.0 / dt,
+                    busy_pct: ((cur.busy_ms.saturating_sub(pc.busy_ms)) as f64 / (dt * 1000.0)
+                        * 100.0)
+                        .clamp(0.0, 100.0),
+                },
+                None => disk::DiskDev {
+                    name: name.clone(),
+                    read_bps: 0.0,
+                    write_bps: 0.0,
+                    busy_pct: 0.0,
+                },
+            }
+        })
+        .collect();
+
+    let mut procs: Vec<proc::ProcInfo> = raw
+        .procs
+        .iter()
+        .map(|(pid, pr)| proc::ProcInfo {
+            pid: *pid,
+            name: pr.name.clone(),
+            state: pr.state,
+            cpu_pct: prev
+                .and_then(|p| p.procs.get(pid))
+                .map(|t| proc::pct(*t, pr.ticks, dt, hz))
+                .unwrap_or(0.0),
+            rss_kb: pr.rss_kb,
+            cmd: pr.cmd.clone(),
+        })
+        .collect();
+    procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+    procs.truncate(512);
+
+    Snapshot {
+        cpu: cpu::CpuSample { total, per_core },
+        mem: raw.mem,
+        net,
+        disk,
+        procs,
+        uptime_secs: raw.uptime,
+        load: raw.load,
+    }
+}
+
+fn read_uptime() -> f64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+fn read_loadavg() -> [f64; 3] {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| {
+            let mut f = s.split_whitespace();
+            Some([f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?])
+        })
+        .unwrap_or([0.0; 3])
+}

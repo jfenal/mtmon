@@ -1,0 +1,455 @@
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Paragraph, Sparkline},
+    Frame,
+};
+
+use crate::metrics::Snapshot;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Cpu,
+    Mem,
+    Net,
+    Disk,
+    Proc,
+}
+
+impl View {
+    fn name(&self) -> &'static str {
+        match self {
+            View::Cpu => "CPU",
+            View::Mem => "MEMORY",
+            View::Net => "NETWORK",
+            View::Disk => "DISKS",
+            View::Proc => "PROCESSES",
+        }
+    }
+}
+
+const HIST: usize = 180;
+
+const DIM: Style = Style::new().fg(Color::DarkGray);
+const LABEL: Style = Style::new().fg(Color::Cyan);
+
+pub struct Ui {
+    pub view: View,
+    pub sort_by_mem: bool,
+    interval: Arc<AtomicU64>,
+    host: String,
+    hist_cpu: VecDeque<u64>,
+    hist_mem: VecDeque<u64>,
+    hist_net_rx: VecDeque<u64>,
+    hist_net_tx: VecDeque<u64>,
+    hist_disk_r: VecDeque<u64>,
+    hist_disk_w: VecDeque<u64>,
+}
+
+impl Ui {
+    pub fn new(interval: Arc<AtomicU64>) -> Self {
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        Self {
+            view: View::Cpu,
+            sort_by_mem: false,
+            interval,
+            host,
+            hist_cpu: VecDeque::new(),
+            hist_mem: VecDeque::new(),
+            hist_net_rx: VecDeque::new(),
+            hist_net_tx: VecDeque::new(),
+            hist_disk_r: VecDeque::new(),
+            hist_disk_w: VecDeque::new(),
+        }
+    }
+
+    pub fn push_history(&mut self, snap: &Option<Snapshot>) {
+        let Some(s) = snap else { return };
+        let push = |q: &mut VecDeque<u64>, v: u64| {
+            if q.len() == HIST {
+                q.pop_front();
+            }
+            q.push_back(v);
+        };
+        push(&mut self.hist_cpu, (s.cpu.total * 100.0) as u64);
+        let mem_pct = if s.mem.total_kb > 0 {
+            s.mem.used_kb * 100 / s.mem.total_kb
+        } else {
+            0
+        };
+        push(&mut self.hist_mem, mem_pct);
+        push(
+            &mut self.hist_net_rx,
+            s.net.iter().map(|d| d.rx_bps as u64).sum(),
+        );
+        push(
+            &mut self.hist_net_tx,
+            s.net.iter().map(|d| d.tx_bps as u64).sum(),
+        );
+        push(
+            &mut self.hist_disk_r,
+            s.disk.iter().map(|d| d.read_bps as u64).sum(),
+        );
+        push(
+            &mut self.hist_disk_w,
+            s.disk.iter().map(|d| d.write_bps as u64).sum(),
+        );
+    }
+
+    pub fn draw(&mut self, f: &mut Frame, snap: &Option<Snapshot>) {
+        let [header, content, footer] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
+                .areas(f.area());
+        self.draw_header(f, header, snap);
+        match self.view {
+            View::Cpu => self.draw_cpu(f, content, snap),
+            View::Mem => self.draw_mem(f, content, snap),
+            View::Net => self.draw_net(f, content, snap),
+            View::Disk => self.draw_disk(f, content, snap),
+            View::Proc => self.draw_proc(f, content, snap),
+        }
+        self.draw_footer(f, footer);
+    }
+
+    fn draw_header(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let (up, load) = match snap {
+            Some(s) => (
+                fmt_dur(s.uptime_secs),
+                format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]),
+            ),
+            None => ("-".to_string(), "-".to_string()),
+        };
+        let iv = self.interval.load(Ordering::Relaxed) as f64 / 1000.0;
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", self.host),
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("up {up}  "), DIM),
+            Span::styled(format!("load {load}  "), DIM),
+            Span::styled(format!("interval {iv:.1}s  "), DIM),
+            Span::styled(
+                format!("{} ", self.view.name()),
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+    }
+
+    fn draw_footer(&self, f: &mut Frame, area: Rect) {
+        let line = Line::from(Span::styled(
+            " c:cpu  m:mem  n:net  d:disk  p:procs  s:sort  +/-:interval  q:quit ",
+            DIM,
+        ));
+        f.render_widget(Paragraph::new(line), area);
+    }
+
+    fn draw_cpu(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let [top, cores] =
+            Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
+
+        let total = snap.as_ref().map(|s| s.cpu.total).unwrap_or(0.0);
+        let block = Block::bordered().title(format!(" cpu {total:.1}% "));
+        let inner = block.inner(top);
+        f.render_widget(block, top);
+        let [spark, lbl] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let data: Vec<u64> = self.hist_cpu.iter().copied().collect();
+        f.render_widget(Sparkline::default().data(data), spark);
+        let load = snap
+            .as_ref()
+            .map(|s| format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]))
+            .unwrap_or_else(|| "- - -".to_string());
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" total ", LABEL),
+                Span::styled(format!("{total:5.1}%   "), Style::new().fg(pct_color(total))),
+                Span::styled(" load ", LABEL),
+                Span::raw(load),
+            ])),
+            lbl,
+        );
+
+        let block = Block::bordered().title(" cores ");
+        let inner = block.inner(cores);
+        f.render_widget(block, cores);
+        let per_core: Vec<f64> = snap
+            .as_ref()
+            .map(|s| s.cpu.per_core.clone())
+            .unwrap_or_default();
+        let bar_w = inner.width.saturating_sub(14) as usize;
+        let mut lines: Vec<Line> = per_core
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                Line::from(vec![
+                    Span::styled(format!("cpu{i:<3} "), DIM),
+                    Span::styled(bar(*p, bar_w), Style::new().fg(pct_color(*p))),
+                    Span::styled(format!(" {:>5.1}%", p), Style::new().fg(pct_color(*p))),
+                ])
+            })
+            .collect();
+        if lines.len() > inner.height as usize {
+            let extra = lines.len() - inner.height as usize;
+            lines.truncate(inner.height as usize - 1);
+            lines.push(Line::from(Span::styled(
+                format!("... +{extra} more cores"),
+                DIM,
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_mem(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" memory ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        };
+        let m = &s.mem;
+        let used_pct = if m.total_kb > 0 {
+            m.used_kb as f64 * 100.0 / m.total_kb as f64
+        } else {
+            0.0
+        };
+        let swap_pct = if m.swap_total_kb > 0 {
+            m.swap_used_kb as f64 * 100.0 / m.swap_total_kb as f64
+        } else {
+            0.0
+        };
+        let bar_w = inner.width.saturating_sub(24) as usize;
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("used  ", LABEL),
+                Span::styled(bar(used_pct, bar_w), Style::new().fg(pct_color(used_pct))),
+                Span::raw(format!(
+                    "  {} / {}",
+                    fmt_kb(m.used_kb),
+                    fmt_kb(m.total_kb)
+                )),
+            ]),
+            Line::from(""),
+            kv("Total", &fmt_kb(m.total_kb)),
+            kv("Used", &fmt_kb(m.used_kb)),
+            kv("Available", &fmt_kb(m.avail_kb)),
+            kv("Buffers", &fmt_kb(m.buffers_kb)),
+            kv("Cached", &fmt_kb(m.cached_kb)),
+            Line::from(""),
+        ];
+        if m.swap_total_kb > 0 {
+            lines.push(Line::from(vec![
+                Span::styled("swap  ", LABEL),
+                Span::styled(bar(swap_pct, bar_w), Style::new().fg(pct_color(swap_pct))),
+                Span::raw(format!(
+                    "  {} / {}",
+                    fmt_kb(m.swap_used_kb),
+                    fmt_kb(m.swap_total_kb)
+                )),
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled("swap  none", DIM)));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_net(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let [devs, rx, tx] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(3),
+            Constraint::Length(3),
+        ])
+        .areas(area);
+
+        let block = Block::bordered().title(" network ");
+        let inner = block.inner(devs);
+        f.render_widget(block, devs);
+        let mut lines = vec![Line::from(Span::styled(
+            format!(
+                "{:<14}{:>13}{:>13}",
+                "iface", "rx", "tx"
+            ),
+            DIM,
+        ))];
+        if let Some(s) = snap {
+            for d in &s.net {
+                lines.push(Line::from(format!(
+                    "{:<14}{:>13}{:>13}",
+                    truncate(&d.name, 14),
+                    fmt_rate(d.rx_bps),
+                    fmt_rate(d.tx_bps)
+                )));
+            }
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+
+        for (area, hist, title) in [
+            (rx, &self.hist_net_rx, " rx total "),
+            (tx, &self.hist_net_tx, " tx total "),
+        ] {
+            let block = Block::bordered().title(title);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            let data: Vec<u64> = hist.iter().copied().collect();
+            f.render_widget(Sparkline::default().data(data), inner);
+        }
+    }
+
+    fn draw_disk(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let [devs, rd, wr] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(3),
+            Constraint::Length(3),
+        ])
+        .areas(area);
+
+        let block = Block::bordered().title(" disks ");
+        let inner = block.inner(devs);
+        f.render_widget(block, devs);
+        let mut lines = vec![Line::from(Span::styled(
+            format!("{:<10}{:>12}{:>12}{:>7}", "device", "read", "write", "busy"),
+            DIM,
+        ))];
+        if let Some(s) = snap {
+            for d in &s.disk {
+                lines.push(Line::from(format!(
+                    "{:<10}{:>12}{:>12}{:>6.1}%",
+                    truncate(&d.name, 10),
+                    fmt_rate(d.read_bps),
+                    fmt_rate(d.write_bps),
+                    d.busy_pct
+                )));
+            }
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+
+        for (area, hist, title) in [
+            (rd, &self.hist_disk_r, " read total "),
+            (wr, &self.hist_disk_w, " write total "),
+        ] {
+            let block = Block::bordered().title(title);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            let data: Vec<u64> = hist.iter().copied().collect();
+            f.render_widget(Sparkline::default().data(data), inner);
+        }
+    }
+
+    fn draw_proc(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let sort = if self.sort_by_mem {
+            "memory"
+        } else {
+            "cpu"
+        };
+        let block = Block::bordered().title(format!(" processes (by {sort}, s to toggle) "));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        };
+        let mut procs = s.procs.clone();
+        if self.sort_by_mem {
+            procs.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb));
+        }
+        let cmd_w = inner.width.saturating_sub(48) as usize;
+        let mut lines = vec![Line::from(Span::styled(
+            format!(
+                "{:>7} {:<20}{:>6}{:>9} {:^1} {}",
+                "PID", "NAME", "CPU%", "MEM", "S", "COMMAND"
+            ),
+            DIM,
+        ))];
+        for p in procs.iter().take(inner.height.saturating_sub(1) as usize) {
+            lines.push(Line::from(format!(
+                "{:>7} {:<20}{:>5.1} {:>8}  {:^1} {}",
+                p.pid,
+                truncate(&p.name, 20),
+                p.cpu_pct,
+                fmt_kb(p.rss_kb),
+                p.state,
+                truncate(&p.cmd, cmd_w),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn kv(label: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<12}"), LABEL),
+        Span::raw(value.to_string()),
+    ])
+}
+
+fn pct_color(p: f64) -> Color {
+    if p < 60.0 {
+        Color::Green
+    } else if p < 85.0 {
+        Color::Yellow
+    } else {
+        Color::Red
+    }
+}
+
+fn bar(pct: f64, width: usize) -> String {
+    let n = ((pct.clamp(0.0, 100.0) / 100.0) * width as f64) as usize;
+    "█".repeat(n) + &"░".repeat(width.saturating_sub(n))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{t}…")
+    }
+}
+
+fn fmt_kb(kb: u64) -> String {
+    if kb < 1024 {
+        format!("{kb} KB")
+    } else if kb < 1024 * 1024 {
+        format!("{:.1} MB", kb as f64 / 1024.0)
+    } else if kb < 1024 * 1024 * 1024 {
+        format!("{:.2} GB", kb as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} TB", kb as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_rate(bps: f64) -> String {
+    if bps < 1024.0 {
+        format!("{bps:.0} B/s")
+    } else if bps < 1024.0 * 1024.0 {
+        format!("{:.1} KB/s", bps / 1024.0)
+    } else if bps < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB/s", bps / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_dur(secs: f64) -> String {
+    let s = secs as u64;
+    let (d, h, m) = (s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
