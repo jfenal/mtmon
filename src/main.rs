@@ -87,8 +87,8 @@ fn main() {
 
 views:
   c      cpu          m      memory       n      network
-  d      disks        j      filesystems  p / t  processes
-  k      kernel       g      toggle pixel graphics (kitty protocol terminals)
+  N      nfs          d      disks        j      filesystems
+  p / t  processes    k      kernel       g      pixel graphics (kitty protocol)
 
 process view (p or t):
   s       cycle sort: nice, cpu, memory, i-o
@@ -242,6 +242,7 @@ fn run(
                     KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
                     KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
                     KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
+                    KeyCode::Char('N') => set_view(&mut ui, ui::View::Nfs),
                     KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
                     KeyCode::Char('j') => set_view(&mut ui, ui::View::Filesystem),
                     KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),

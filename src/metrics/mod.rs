@@ -13,12 +13,16 @@ pub mod filesystem;
 pub mod kernel;
 pub mod mem;
 pub mod net;
+pub mod nfs;
 pub mod proc;
+pub mod sock;
 
 use cpu::Counters;
 use disk::DiskCounters;
 use kernel::KernelCounters;
 use net::NetCounters;
+use nfs::NfsRaw;
+use sock::{SockStat, TcpUdpRaw};
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -31,6 +35,9 @@ pub struct Snapshot {
     pub uptime_secs: f64,
     pub load: [f64; 3],
     pub kernel: kernel::KernelSample,
+    pub nfs: nfs::NfsSample,
+    pub tcpudp: sock::TcpUdpSample,
+    pub sockstat: SockStat,
 }
 
 #[derive(Default)]
@@ -40,6 +47,8 @@ struct Prev {
     disk: Vec<(String, DiskCounters)>,
     procs: HashMap<u32, u64>,
     kernel: KernelCounters,
+    nfs: NfsRaw,
+    tcpudp: TcpUdpRaw,
     at: Option<Instant>,
 }
 
@@ -54,6 +63,9 @@ struct Raw {
     uptime: f64,
     load: [f64; 3],
     kernel: KernelCounters,
+    nfs: NfsRaw,
+    tcpudp: TcpUdpRaw,
+    sockstat: SockStat,
 }
 
 pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>) {
@@ -69,6 +81,8 @@ pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>)
             disk: raw.disk,
             procs: raw.procs.iter().map(|(pid, p)| (*pid, p.ticks)).collect(),
             kernel: raw.kernel,
+            nfs: raw.nfs,
+            tcpudp: raw.tcpudp,
             at: Some(Instant::now()),
         };
         std::thread::sleep(Duration::from_millis(interval.load(Ordering::Relaxed)));
@@ -86,6 +100,7 @@ fn clk_tck() -> u64 {
 }
 
 fn collect() -> Raw {
+    let (tcpudp, sockstat) = sock::read();
     Raw {
         cpus: cpu::read(),
         mem: mem::read(),
@@ -96,6 +111,9 @@ fn collect() -> Raw {
         uptime: read_uptime(),
         load: read_loadavg(),
         kernel: kernel::read(),
+        nfs: nfs::read(),
+        tcpudp,
+        sockstat,
     }
 }
 
@@ -131,11 +149,13 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
                     name: name.clone(),
                     rx_bps: cur.rx.saturating_sub(pc.rx) as f64 / dt,
                     tx_bps: cur.tx.saturating_sub(pc.tx) as f64 / dt,
+                    errs: cur.into(),
                 },
                 None => net::NetDev {
                     name: name.clone(),
                     rx_bps: 0.0,
                     tx_bps: 0.0,
+                    errs: cur.into(),
                 },
             }
         })
@@ -191,6 +211,20 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         None => kernel::KernelSample::default(),
     };
 
+    // prev.at is None on the very first sample: skip rate derivation so
+    // cumulative counters are not reported as one-second rates.
+    let tcpudp = match prev {
+        Some(p) if p.at.is_some() => sock::rate(&p.tcpudp, &raw.tcpudp, dt),
+        _ => sock::TcpUdpSample {
+            raw: raw.tcpudp,
+            ..Default::default()
+        },
+    };
+    let nfs = match prev {
+        Some(p) => nfs::rate(&p.nfs, &raw.nfs, dt),
+        None => nfs::NfsSample::default(),
+    };
+
     Snapshot {
         cpu: cpu::CpuSample { total, per_core },
         mem: raw.mem,
@@ -201,6 +235,9 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         uptime_secs: raw.uptime,
         load: raw.load,
         kernel,
+        nfs,
+        tcpudp,
+        sockstat: raw.sockstat,
     }
 }
 

@@ -14,13 +14,14 @@ use ratatui::{
     Frame,
 };
 
-use crate::metrics::Snapshot;
+use crate::metrics::{net, nfs, Snapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Cpu,
     Mem,
     Net,
+    Nfs,
     Disk,
     Filesystem,
     Proc,
@@ -33,6 +34,7 @@ impl View {
             View::Cpu => "CPU",
             View::Mem => "MEMORY",
             View::Net => "NETWORK",
+            View::Nfs => "NFS",
             View::Disk => "DISKS",
             View::Filesystem => "FILESYSTEMS",
             View::Proc => "PROCESSES",
@@ -196,6 +198,7 @@ impl Ui {
             View::Cpu => self.draw_cpu(f, content, snap),
             View::Mem => self.draw_mem(f, content, snap),
             View::Net => self.draw_net(f, content, snap),
+            View::Nfs => self.draw_nfs(f, content, snap),
             View::Disk => self.draw_disk(f, content, snap),
             View::Filesystem => self.draw_fs(f, content, snap),
             View::Proc => self.draw_proc(f, content, snap),
@@ -234,7 +237,7 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(
-            " c:cpu  m:mem  n:net  d:disk  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
+            " c:cpu  m:mem  n:net  N:nfs  d:disk  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
             DIM,
         )];
         if let Some((path, written, total, failed)) = &self.cap {
@@ -253,10 +256,11 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 21] = [
+        const KEYS: [(&str, &str); 22] = [
             ("c", "cpu view"),
             ("m", "memory view"),
             ("n", "network view"),
+            ("N", "nfs view (client/server operations)"),
             ("d", "disk view"),
             ("j", "filesystem view"),
             ("p / t", "process view"),
@@ -422,8 +426,22 @@ impl Ui {
     }
 
     fn draw_net(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let [devs, rx, tx] = Layout::vertical([
+        // Interfaces with any error/drop/collision counters set get an
+        // extra table, like nmon's error section.
+        let err_devs: Vec<&net::NetDev> = snap
+            .as_ref()
+            .map(|s| s.net.iter().filter(|d| d.errs.any()).collect())
+            .unwrap_or_default();
+        let more = err_devs.len() > 8;
+        let err_h = if err_devs.is_empty() {
+            0
+        } else {
+            3 + err_devs.len().min(8) as u16 + u16::from(more)
+        };
+        let [devs, tcpudp, errs, rx, tx] = Layout::vertical([
             Constraint::Min(0),
+            Constraint::Length(6),
+            Constraint::Length(err_h),
             Constraint::Length(3),
             Constraint::Length(3),
         ])
@@ -451,6 +469,11 @@ impl Ui {
         }
         f.render_widget(Paragraph::new(lines), inner);
 
+        self.draw_tcpudp(f, tcpudp, snap);
+        if !err_devs.is_empty() {
+            self.draw_net_errors(f, errs, &err_devs, more);
+        }
+
         for (area, hist, title) in [
             (rx, &self.hist_net_rx, " rx total "),
             (tx, &self.hist_net_tx, " tx total "),
@@ -461,6 +484,198 @@ impl Ui {
             let data: Vec<u64> = hist.iter().copied().collect();
             f.render_widget(Sparkline::default().data(data), inner);
         }
+    }
+
+    fn draw_tcpudp(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" tcp/udp/sockets ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else { return };
+        let t = s.tcpudp.raw;
+        let sk = s.sockstat;
+        let lines = vec![
+            Line::from(format!(
+                "TCP   estab {:>6}   active {:>9}   passive {:>9}   attempts {:>7}",
+                t.tcp_curr_estab, t.tcp_active_opens, t.tcp_passive_opens, t.tcp_attempt_fails
+            )),
+            Line::from(format!(
+                "      segs in {:>9.0}/s   out {:>9.0}/s   retrans {:>7} ({:.1}/s)",
+                s.tcpudp.tcp_in_segs_per_sec,
+                s.tcpudp.tcp_out_segs_per_sec,
+                t.tcp_retrans_segs,
+                s.tcpudp.tcp_retrans_per_sec
+            )),
+            Line::from(format!(
+                "UDP   in {:>9} ({:.0}/s)   out {:>9} ({:.0}/s)   noport {:>6}   err {:>4}",
+                t.udp_in_datagrams,
+                s.tcpudp.udp_in_per_sec,
+                t.udp_out_datagrams,
+                s.tcpudp.udp_out_per_sec,
+                t.udp_no_ports,
+                t.udp_in_errors
+            )),
+            Line::from(format!(
+                "socks used {:>6}   tcp inuse {:>4} mem {:>6}   udp inuse {:>4} mem {:>5}",
+                sk.sockets_used, sk.tcp_inuse, sk.tcp_mem, sk.udp_inuse, sk.udp_mem
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_net_errors(&self, f: &mut Frame, area: Rect, devs: &[&net::NetDev], more: bool) {
+        let block = Block::bordered().title(" interface errors ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let mut lines = vec![Line::from(Span::styled(
+            format!(
+                "{:<10}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}",
+                "iface", "iErr", "iDrop", "iFifo", "iFrame", "oErr", "oDrop", "oFifo", "oCarr", "oColl"
+            ),
+            DIM,
+        ))];
+        for d in devs.iter().take(8) {
+            let e = &d.errs;
+            let cell = |v: u64| {
+                Span::styled(
+                    format!("{v:>7}"),
+                    if v > 0 {
+                        Style::new().fg(Color::Red)
+                    } else {
+                        DIM
+                    },
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::styled(truncate(&d.name, 10), DIM),
+                cell(e.ierrs),
+                cell(e.idrop),
+                cell(e.ififo),
+                cell(e.iframe),
+                cell(e.oerrs),
+                cell(e.odrop),
+                cell(e.ofifo),
+                cell(e.ocarrier),
+                cell(e.ocolls),
+            ]));
+        }
+        if more {
+            lines.push(Line::from(Span::styled(
+                format!("... +{} more", devs.len() - 8),
+                DIM,
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_nfs(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" NFS operations per second ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else {
+            f.render_widget(
+                Paragraph::new(Line::from("waiting for first sample...")),
+                inner,
+            );
+            return;
+        };
+        let n = &s.nfs;
+        if !n.v2_active && !n.v3_active && !n.v4c_active && !n.v4s_active {
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from("NFS is not active on this host."),
+                    Line::from(Span::styled(
+                        "/proc/net/rpc/nfs and nfsd report no operation counters",
+                        DIM,
+                    )),
+                ]),
+                inner,
+            );
+            return;
+        }
+
+        let mut lines = vec![Line::from(Span::styled(
+            format!(
+                "{:<13}{:>9}{:>9}  {:<13}{:>9}{:>9}",
+                if n.v2_active { " NFSv2" } else { " NFSv2 off" },
+                "client",
+                "server",
+                if n.v3_active { " NFSv3" } else { " NFSv3 off" },
+                "client",
+                "server"
+            ),
+            DIM,
+        ))];
+        for i in 0..nfs::V3_NAMES.len().max(nfs::V2_NAMES.len()) {
+            let left = if n.v2_active && i < nfs::V2_NAMES.len() {
+                format!(
+                    "{:<13}{:>9.1}{:>9.1}",
+                    nfs::V2_NAMES[i],
+                    n.v2c.get(i).copied().unwrap_or(0.0),
+                    n.v2s.get(i).copied().unwrap_or(0.0)
+                )
+            } else {
+                String::new()
+            };
+            let right = if n.v3_active && i < nfs::V3_NAMES.len() {
+                format!(
+                    "{:<13}{:>9.1}{:>9.1}",
+                    nfs::V3_NAMES[i],
+                    n.v3c.get(i).copied().unwrap_or(0.0),
+                    n.v3s.get(i).copied().unwrap_or(0.0)
+                )
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(vec![
+                Span::raw(left),
+                Span::raw("  "),
+                Span::raw(right),
+            ]));
+        }
+        if n.v2_active || n.v3_active {
+            let left = if n.v2_active {
+                format!(
+                    "{:<13}{:>9.1}{:>9.1}",
+                    "total",
+                    n.v2c.iter().sum::<f64>(),
+                    n.v2s.iter().sum::<f64>()
+                )
+            } else {
+                String::new()
+            };
+            let right = if n.v3_active {
+                format!(
+                    "{:<13}{:>9.1}{:>9.1}",
+                    "total",
+                    n.v3c.iter().sum::<f64>(),
+                    n.v3s.iter().sum::<f64>()
+                )
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(vec![
+                Span::raw(left),
+                Span::raw("  "),
+                Span::raw(right),
+            ]));
+        }
+        if n.v4c_active || n.v4s_active {
+            let mut v4 = String::from("NFSv4:");
+            if n.v4c_active {
+                v4.push_str(&format!(
+                    " client {:.1}/s ({} ops)",
+                    n.v4c_rate, n.v4c_ops
+                ));
+            }
+            if n.v4s_active {
+                v4.push_str(&format!(
+                    " server {:.1}/s ({} ops)",
+                    n.v4s_rate, n.v4s_ops
+                ));
+            }
+            lines.push(Line::from(v4));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn draw_disk(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
