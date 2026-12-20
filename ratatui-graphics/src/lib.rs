@@ -6,6 +6,27 @@
 //! to text rendering.
 //!
 //! [kitty graphics protocol]: https://sw.kovidgoyal.net/kitty/graphics-protocol/
+//!
+//! # Examples
+//!
+//! Draw an RGBA image underneath ratatui's text, once per frame. When
+//! [`detect`](Graphics::detect) reports no support, [`new`](Graphics::new)
+//! returns `None` and the application renders text instead.
+//!
+//! ```
+//! use ratatui::layout::Rect;
+//! use ratatui_graphics::{Graphics, Support};
+//!
+//! // Applications probe the terminal once at startup (after enabling raw
+//! // mode). A doctest has no terminal, so capability flags are set directly.
+//! let support = Support { inline: true, shm: false };
+//! let mut gfx = Graphics::new(support).expect("inline graphics assumed");
+//!
+//! // 20x8 opaque grey pixels; the terminal scales them to the cell region.
+//! let rgba = vec![0x80u8; 4 * 20 * 8];
+//! gfx.draw(&rgba, 20, 8, Rect::new(0, 0, 80, 24))?;
+//! # Ok::<(), std::io::Error>(())
+//! ```
 
 mod encode;
 mod probe;
