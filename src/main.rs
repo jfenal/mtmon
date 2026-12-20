@@ -86,9 +86,10 @@ fn main() {
 -i, --interval <secs>   sample interval in seconds (default 1, range 0.2-10)
 
 views:
-  c      cpu          m      memory       n      network
-  N      nfs          d      disks        j      filesystems
-  p / t  processes    k      kernel       g      pixel graphics (kitty protocol)
+  c      cpu          m      memory       M      mhz (per core)
+  n      network      N      nfs          d      disks
+  j      filesystems  p / t  processes    k      kernel
+  g      pixel graphics (kitty protocol)
 
 process view (p or t):
   s       cycle sort: nice, cpu, memory, i-o
@@ -249,6 +250,7 @@ fn run(
                     }
                     KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
                     KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
+                    KeyCode::Char('M') => set_view(&mut ui, ui::View::Mhz),
                     KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
                     KeyCode::Char('N') => set_view(&mut ui, ui::View::Nfs),
                     KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),

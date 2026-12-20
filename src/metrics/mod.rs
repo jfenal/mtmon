@@ -28,6 +28,8 @@ use sock::{SockStat, TcpUdpRaw};
 pub struct Snapshot {
     pub cpu: cpu::CpuSample,
     pub mem: mem::MemSample,
+    pub vmstat: mem::VmstatSample,
+    pub freqs: Vec<mem::CoreFreq>,
     pub net: Vec<net::NetDev>,
     pub disk: Vec<disk::DiskDev>,
     pub fs: Vec<filesystem::FsInfo>,
@@ -43,6 +45,7 @@ pub struct Snapshot {
 #[derive(Default)]
 struct Prev {
     cpus: Vec<Counters>,
+    vmstat: mem::VmstatCounters,
     net: Vec<(String, NetCounters)>,
     disk: Vec<(String, DiskCounters)>,
     procs: HashMap<u32, u64>,
@@ -56,6 +59,8 @@ struct Prev {
 struct Raw {
     cpus: Vec<Counters>,
     mem: mem::MemSample,
+    vmstat: mem::VmstatCounters,
+    freqs: Vec<mem::CoreFreq>,
     net: Vec<(String, NetCounters)>,
     disk: Vec<(String, DiskCounters)>,
     fs: Vec<filesystem::FsInfo>,
@@ -77,6 +82,7 @@ pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>)
         *out.lock().expect("metrics output lock") = Some(snap);
         prev = Prev {
             cpus: raw.cpus,
+            vmstat: raw.vmstat,
             net: raw.net,
             disk: raw.disk,
             procs: raw.procs.iter().map(|(pid, p)| (*pid, p.ticks)).collect(),
@@ -104,6 +110,8 @@ fn collect() -> Raw {
     Raw {
         cpus: cpu::read(),
         mem: mem::read(),
+        vmstat: mem::read_vmstat(),
+        freqs: mem::read_freqs(),
         net: net::read(),
         disk: disk::read(),
         fs: filesystem::read(),
@@ -213,6 +221,12 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
 
     // prev.at is None on the very first sample: skip rate derivation so
     // cumulative counters are not reported as one-second rates.
+    let vmstat = match prev {
+        Some(p) if p.at.is_some() => {
+            mem::vmstat_rate(&p.vmstat, &raw.vmstat, dt, mem::page_kb())
+        }
+        _ => mem::VmstatSample::default(),
+    };
     let tcpudp = match prev {
         Some(p) if p.at.is_some() => sock::rate(&p.tcpudp, &raw.tcpudp, dt),
         _ => sock::TcpUdpSample {
@@ -228,6 +242,8 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
     Snapshot {
         cpu: cpu::CpuSample { total, per_core },
         mem: raw.mem,
+        vmstat,
+        freqs: raw.freqs.clone(),
         net,
         disk,
         fs: raw.fs.clone(),

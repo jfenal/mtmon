@@ -20,6 +20,7 @@ use crate::metrics::{net, nfs, Snapshot};
 pub enum View {
     Cpu,
     Mem,
+    Mhz,
     Net,
     Nfs,
     Disk,
@@ -33,6 +34,7 @@ impl View {
         match self {
             View::Cpu => "CPU",
             View::Mem => "MEMORY",
+            View::Mhz => "MHz",
             View::Net => "NETWORK",
             View::Nfs => "NFS",
             View::Disk => "DISKS",
@@ -200,6 +202,7 @@ impl Ui {
         match self.view {
             View::Cpu => self.draw_cpu(f, content, snap),
             View::Mem => self.draw_mem(f, content, snap),
+            View::Mhz => self.draw_mhz(f, content, snap),
             View::Net => self.draw_net(f, content, snap),
             View::Nfs => self.draw_nfs(f, content, snap),
             View::Disk => self.draw_disk(f, content, snap),
@@ -240,7 +243,7 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(
-            " c:cpu  m:mem  n:net  N:nfs  d:disk  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
+            " c:cpu  m:mem  M:MHz  n:net  N:nfs  d:disk  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
             DIM,
         )];
         if let Some((path, written, total, failed)) = &self.cap {
@@ -259,9 +262,10 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 22] = [
+        const KEYS: [(&str, &str); 23] = [
             ("c", "cpu view"),
             ("m", "memory view"),
+            ("M", "per-core MHz view"),
             ("n", "network view"),
             ("N", "nfs view (client/server operations)"),
             ("d", "disk view"),
@@ -397,6 +401,7 @@ impl Ui {
             return;
         };
         let m = &s.mem;
+        let v = &s.vmstat;
         let used_pct = if m.total_kb > 0 {
             m.used_kb as f64 * 100.0 / m.total_kb as f64
         } else {
@@ -407,7 +412,7 @@ impl Ui {
         } else {
             0.0
         };
-        let bar_w = inner.width.saturating_sub(24) as usize;
+        let bar_w = inner.width.saturating_sub(26) as usize;
         let mut lines = vec![
             Line::from(vec![
                 Span::styled("used  ", LABEL),
@@ -418,13 +423,6 @@ impl Ui {
                     fmt_kb(m.total_kb)
                 )),
             ]),
-            Line::from(""),
-            kv("Total", &fmt_kb(m.total_kb)),
-            kv("Used", &fmt_kb(m.used_kb)),
-            kv("Available", &fmt_kb(m.avail_kb)),
-            kv("Buffers", &fmt_kb(m.buffers_kb)),
-            kv("Cached", &fmt_kb(m.cached_kb)),
-            Line::from(""),
         ];
         if m.swap_total_kb > 0 {
             lines.push(Line::from(vec![
@@ -438,6 +436,103 @@ impl Ui {
             ]));
         } else {
             lines.push(Line::from(Span::styled("swap  none", DIM)));
+        }
+        lines.extend([
+            Line::from(""),
+            kv("Total", &fmt_kb(m.total_kb)),
+            kv("Used", &fmt_kb(m.used_kb)),
+            kv("Available", &fmt_kb(m.avail_kb)),
+            kv("Buffers", &fmt_kb(m.buffers_kb)),
+            kv("Cached", &fmt_kb(m.cached_kb)),
+            kv("SReclaimable", &fmt_kb(m.sreclaim_kb)),
+            kv("SUnreclaim", &fmt_kb(m.sunreclaim_kb)),
+            Line::from(""),
+            kv("Dirty", &fmt_kb(m.dirty_kb)),
+            kv("Writeback", &fmt_kb(m.writeback_kb)),
+            kv("Mapped", &fmt_kb(m.mapped_kb)),
+            kv("Commit_AS", &fmt_kb(m.committed_as_kb)),
+            kv("PageTables", &fmt_kb(m.pagetables_kb)),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("paging       ", LABEL),
+                Span::raw(format!(
+                    "read {:.0} KB/s  write {:.0} KB/s",
+                    v.pgpgin_kb, v.pgpgout_kb
+                )),
+            ]),
+            Line::from(vec![
+                Span::styled("             ", DIM),
+                Span::raw(format!(
+                    "swapin {:.0} KB/s  swapout {:.0} KB/s",
+                    v.pswpin_kb, v.pswpout_kb
+                )),
+            ]),
+            Line::from(vec![
+                Span::styled("             ", DIM),
+                Span::raw(format!(
+                    "scan {:.0} pg/s  steal {:.0} pg/s",
+                    v.pgscan_ps, v.pgsteal_ps
+                )),
+            ]),
+        ]);
+        if m.huge_total > 0 {
+            lines.push(kv(
+                "hugepages",
+                &format!(
+                    "{} total  {} free  {} rsvd  ({} kB pages)",
+                    m.huge_total, m.huge_free, m.huge_rsvd, m.huge_size_kb
+                ),
+            ));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// nmon `M` view: current vs maximum frequency for every core.
+    fn draw_mhz(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" MHz ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        };
+        if s.freqs.is_empty() {
+            f.render_widget(
+                Paragraph::new(" no frequency data (cpufreq unavailable)"),
+                inner,
+            );
+            return;
+        }
+        let bar_w = inner.width.saturating_sub(26) as usize;
+        let mut lines: Vec<Line> = s
+            .freqs
+            .iter()
+            .enumerate()
+            .map(|(i, fr)| {
+                let pct = if fr.max_mhz > 0 {
+                    fr.mhz as f64 * 100.0 / fr.max_mhz as f64
+                } else {
+                    0.0
+                };
+                let val = if fr.max_mhz > 0 {
+                    format!("  {:>4} / {:>4} MHz", fr.mhz, fr.max_mhz)
+                } else {
+                    format!("  {:>4} MHz", fr.mhz)
+                };
+                Line::from(vec![
+                    Span::styled(format!("cpu{i:<3} "), DIM),
+                    Span::styled(bar(pct, bar_w), LABEL),
+                    Span::raw(val),
+                ])
+            })
+            .collect();
+        if inner.height > 0 && lines.len() > inner.height as usize {
+            let extra = lines.len() - inner.height as usize;
+            lines.truncate(inner.height as usize - 1);
+            lines.push(Line::from(Span::styled(
+                format!("... +{extra} more cores"),
+                DIM,
+            )));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -937,7 +1032,7 @@ impl Ui {
 
 fn kv(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<12}"), LABEL),
+        Span::styled(format!("{label:<13}"), LABEL),
         Span::raw(value.to_string()),
     ])
 }
