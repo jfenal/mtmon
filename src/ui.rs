@@ -23,6 +23,7 @@ pub enum View {
     Net,
     Disk,
     Proc,
+    Kernel,
 }
 
 impl View {
@@ -33,6 +34,7 @@ impl View {
             View::Net => "NETWORK",
             View::Disk => "DISKS",
             View::Proc => "PROCESSES",
+            View::Kernel => "KERNEL",
         }
     }
 }
@@ -55,6 +57,9 @@ pub struct Ui {
     hist_net_tx: VecDeque<u64>,
     hist_disk_r: VecDeque<u64>,
     hist_disk_w: VecDeque<u64>,
+    hist_ctxt: VecDeque<u64>,
+    hist_intr: VecDeque<u64>,
+    hist_fork: VecDeque<u64>,
 }
 
 impl Ui {
@@ -75,6 +80,9 @@ impl Ui {
             hist_net_tx: VecDeque::new(),
             hist_disk_r: VecDeque::new(),
             hist_disk_w: VecDeque::new(),
+            hist_ctxt: VecDeque::new(),
+            hist_intr: VecDeque::new(),
+            hist_fork: VecDeque::new(),
         }
     }
 
@@ -109,6 +117,9 @@ impl Ui {
             &mut self.hist_disk_w,
             s.disk.iter().map(|d| d.write_bps as u64).sum(),
         );
+        push(&mut self.hist_ctxt, s.kernel.ctxt_per_sec as u64);
+        push(&mut self.hist_intr, s.kernel.intr_per_sec as u64);
+        push(&mut self.hist_fork, s.kernel.forks_per_sec as u64);
     }
 
     pub fn draw(&mut self, f: &mut Frame, snap: &Option<Snapshot>) {
@@ -122,6 +133,7 @@ impl Ui {
             View::Net => self.draw_net(f, content, snap),
             View::Disk => self.draw_disk(f, content, snap),
             View::Proc => self.draw_proc(f, content, snap),
+            View::Kernel => self.draw_kernel(f, content, snap),
         }
         self.draw_footer(f, footer);
         if self.show_help {
@@ -156,7 +168,7 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let line = Line::from(Span::styled(
-            " c:cpu  m:mem  n:net  d:disk  p:procs  s:sort  +/-:interval  h:help  q:quit ",
+            " c:cpu  m:mem  n:net  d:disk  p:procs  k:kernel  s:sort  +/-:interval  h:help  q:quit ",
             DIM,
         ));
         f.render_widget(Paragraph::new(line), area);
@@ -440,6 +452,51 @@ impl Ui {
             )));
         }
         f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_kernel(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let [stats, ctxt, intr] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(3),
+            Constraint::Length(3),
+        ])
+        .areas(area);
+
+        let block = Block::bordered().title(" kernel ");
+        let inner = block.inner(stats);
+        f.render_widget(block, stats);
+        let Some(s) = snap else {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        };
+        let k = &s.kernel;
+        let lines = vec![
+            kv("Run queue", &k.procs_running.to_string()),
+            kv("Blocked", &k.procs_blocked.to_string()),
+            Line::from(""),
+            kv("Context switch", &format!("{:.0} /s", k.ctxt_per_sec)),
+            kv("Interrupts", &format!("{:.0} /s", k.intr_per_sec)),
+            kv("Forks", &format!("{:.1} /s", k.forks_per_sec)),
+            Line::from(""),
+            kv("Load avg", &format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2])),
+            kv("Uptime", &fmt_dur(s.uptime_secs)),
+            Line::from(""),
+            kv("Page in", &fmt_rate((k.pgpgin_per_sec as f64) * 4096.0)),
+            kv("Page out", &fmt_rate((k.pgpgout_per_sec as f64) * 4096.0)),
+            kv("Maj faults", &format!("{:.1} /s", k.pgmajfault_per_sec)),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+
+        for (area, hist, title) in [
+            (ctxt, &self.hist_ctxt, " context switches "),
+            (intr, &self.hist_intr, " interrupts "),
+        ] {
+            let block = Block::bordered().title(title);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            let data: Vec<u64> = hist.iter().copied().collect();
+            f.render_widget(Sparkline::default().data(data), inner);
+        }
     }
 }
 

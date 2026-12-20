@@ -46,7 +46,7 @@ fn main() {
 
 views:
   c / 1  cpu        m / 2  memory     n / 3  network
-  d / 4  disks      p / 5  processes
+  d / 4  disks      p / 5  processes  k / 6  kernel
   s      sort processes by memory instead of cpu
 
 other:
@@ -119,11 +119,13 @@ fn run(interval_ms: u64) -> io::Result<()> {
                     KeyCode::Char('n') => ui.view = ui::View::Net,
                     KeyCode::Char('d') => ui.view = ui::View::Disk,
                     KeyCode::Char('p') | KeyCode::Char('t') => ui.view = ui::View::Proc,
+                    KeyCode::Char('k') => ui.view = ui::View::Kernel,
                     KeyCode::Char('1') => ui.view = ui::View::Cpu,
                     KeyCode::Char('2') => ui.view = ui::View::Mem,
                     KeyCode::Char('3') => ui.view = ui::View::Net,
                     KeyCode::Char('4') => ui.view = ui::View::Disk,
                     KeyCode::Char('5') => ui.view = ui::View::Proc,
+                    KeyCode::Char('6') => ui.view = ui::View::Kernel,
                     KeyCode::Char('s') => ui.sort_by_mem = !ui.sort_by_mem,
                     KeyCode::Char('+') | KeyCode::Char('=') => bump_interval(&interval, 2.0),
                     KeyCode::Char('-') => bump_interval(&interval, 0.5),
