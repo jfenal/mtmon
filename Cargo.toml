@@ -6,6 +6,7 @@ description = "Modern Terminal Monitor"
 license = "MIT"
 
 [dependencies]
+libc = "0.2"
 ratatui = "0.29"
 ratatui-graphics = { path = "ratatui-graphics" }
 

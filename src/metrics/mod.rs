@@ -9,6 +9,7 @@ use std::{
 
 pub mod cpu;
 pub mod disk;
+pub mod filesystem;
 pub mod kernel;
 pub mod mem;
 pub mod net;
@@ -25,6 +26,7 @@ pub struct Snapshot {
     pub mem: mem::MemSample,
     pub net: Vec<net::NetDev>,
     pub disk: Vec<disk::DiskDev>,
+    pub fs: Vec<filesystem::FsInfo>,
     pub procs: Vec<proc::ProcInfo>,
     pub uptime_secs: f64,
     pub load: [f64; 3],
@@ -47,6 +49,7 @@ struct Raw {
     mem: mem::MemSample,
     net: Vec<(String, NetCounters)>,
     disk: Vec<(String, DiskCounters)>,
+    fs: Vec<filesystem::FsInfo>,
     procs: Vec<(u32, proc::ProcRaw)>,
     uptime: f64,
     load: [f64; 3],
@@ -88,6 +91,7 @@ fn collect() -> Raw {
         mem: mem::read(),
         net: net::read(),
         disk: disk::read(),
+        fs: filesystem::read(),
         procs: proc::read(),
         uptime: read_uptime(),
         load: read_loadavg(),
@@ -192,6 +196,7 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         mem: raw.mem,
         net,
         disk,
+        fs: raw.fs.clone(),
         procs,
         uptime_secs: raw.uptime,
         load: raw.load,

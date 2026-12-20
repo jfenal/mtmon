@@ -22,6 +22,7 @@ pub enum View {
     Mem,
     Net,
     Disk,
+    Filesystem,
     Proc,
     Kernel,
 }
@@ -33,6 +34,7 @@ impl View {
             View::Mem => "MEMORY",
             View::Net => "NETWORK",
             View::Disk => "DISKS",
+            View::Filesystem => "FILESYSTEMS",
             View::Proc => "PROCESSES",
             View::Kernel => "KERNEL",
         }
@@ -195,6 +197,7 @@ impl Ui {
             View::Mem => self.draw_mem(f, content, snap),
             View::Net => self.draw_net(f, content, snap),
             View::Disk => self.draw_disk(f, content, snap),
+            View::Filesystem => self.draw_fs(f, content, snap),
             View::Proc => self.draw_proc(f, content, snap),
             View::Kernel => self.draw_kernel(f, content, snap),
         }
@@ -231,7 +234,7 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(
-            " c:cpu  m:mem  n:net  d:disk  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
+            " c:cpu  m:mem  n:net  d:disk  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
             DIM,
         )];
         if let Some((path, written, total, failed)) = &self.cap {
@@ -250,13 +253,14 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 20] = [
-            ("c / 1", "cpu view"),
-            ("m / 2", "memory view"),
-            ("n / 3", "network view"),
-            ("d / 4", "disk view"),
-            ("p / t / 5", "process view"),
-            ("k / 6", "kernel view"),
+        const KEYS: [(&str, &str); 21] = [
+            ("c", "cpu view"),
+            ("m", "memory view"),
+            ("n", "network view"),
+            ("d", "disk view"),
+            ("j", "filesystem view"),
+            ("p / t", "process view"),
+            ("k", "kernel view"),
             ("s", "cycle process sort: nice, cpu, memory, i-o"),
             ("1 3 4 5", "sort processes: nice, cpu, memory, i-o (process view)"),
             ("u", "show command lines instead of columns (process view)"),
@@ -499,6 +503,73 @@ impl Ui {
         }
     }
 
+    /// nmon `j` view: mounted filesystems with df-style usage. Mounts whose
+    /// statfs fails (stale automount, dead NFS) keep "-" instead of bogus
+    /// numbers; virtual filesystems are filtered in the collector.
+    fn draw_fs(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" filesystems ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        };
+        // Fixed prefix: device(20) + size/used/avail(6) + use%/inode(5) +
+        // type(9) + separators; the mount point takes the rest.
+        const PREFIX: usize = 64;
+        let mut lines = vec![Line::from(Span::styled(
+            format!(
+                "{:<20} {:>6} {:>6} {:>6} {:>5} {:>5} {:>9} {}",
+                "Filesystem", "Size", "Used", "Avail", "Use%", "IUsed", "Type", "Mount point"
+            ),
+            DIM,
+        ))];
+        let mount_w = inner.width.saturating_sub(PREFIX as u16) as usize;
+        for fs in &s.fs {
+            let (size, used, avail, use_s, ino_s, use_style) = if fs.size_b == 0 {
+                (
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    DIM,
+                )
+            } else {
+                (
+                    fmt_size(fs.size_b),
+                    fmt_size(fs.used_b),
+                    fmt_size(fs.avail_b),
+                    format!("{:.0}%", fs.use_pct().ceil()),
+                    match fs.inode_pct() {
+                        Some(p) => format!("{:.0}%", p.ceil()),
+                        None => "-".to_string(),
+                    },
+                    Style::new().fg(pct_color(fs.use_pct())),
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::raw(format!("{:<20}", truncate(&fs.device, 20))),
+                Span::raw(format!(" {size:>6} {used:>6} {avail:>6} ")),
+                Span::styled(format!("{use_s:>5} {ino_s:>5} "), use_style),
+                Span::raw(format!(
+                    "{:>9} {}",
+                    truncate(&fs.fstype, 9),
+                    truncate(&fs.mount, mount_w)
+                )),
+            ]));
+        }
+        if inner.height > 0 && lines.len() > inner.height as usize {
+            let extra = lines.len() - inner.height as usize;
+            lines.truncate(inner.height as usize - 1);
+            lines.push(Line::from(Span::styled(
+                format!("... +{extra} more mounts"),
+                DIM,
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn draw_proc(&mut self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
         let Some(s) = snap else {
             let block = Block::bordered().title(" processes ");
@@ -684,6 +755,24 @@ fn fmt_bytes(b: u64) -> String {
         format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// df-style human size for the filesystem table: "466G", "1.2T", "932M".
+fn fmt_size(b: u64) -> String {
+    const UNITS: [char; 6] = ['B', 'K', 'M', 'G', 'T', 'P'];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b}B")
+    } else if v >= 100.0 || v.fract() == 0.0 {
+        format!("{v:.0}{}", UNITS[u])
+    } else {
+        format!("{v:.1}{}", UNITS[u])
     }
 }
 

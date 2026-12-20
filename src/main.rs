@@ -86,11 +86,11 @@ fn main() {
 -i, --interval <secs>   sample interval in seconds (default 1, range 0.2-10)
 
 views:
-  c / 1  cpu        m / 2  memory     n / 3  network
-  d / 4  disks      p / 5  processes  k / 6  kernel
-  g      toggle pixel graphics (kitty protocol terminals)
+  c      cpu          m      memory       n      network
+  d      disks        j      filesystems  p / t  processes
+  k      kernel       g      toggle pixel graphics (kitty protocol terminals)
 
-process view (p or 5):
+process view (p or t):
   s       cycle sort: nice, cpu, memory, i-o
   1/3/4/5 sort processes: nice, cpu, memory, i-o
   u       show full command lines instead of columns
@@ -243,10 +243,11 @@ fn run(
                     KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
                     KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
                     KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
+                    KeyCode::Char('j') => set_view(&mut ui, ui::View::Filesystem),
                     KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),
                     KeyCode::Char('k') => set_view(&mut ui, ui::View::Kernel),
-                    // digits are view keys, except in the process view where
-                    // 1/3/4/5 are nmon's sort keys (2/6 stay view keys)
+                    // digits are panel-local actions, never view switches;
+                    // in the process view they are nmon's sort keys
                     KeyCode::Char('1') if ui.view == ui::View::Proc => {
                         set_sort(&mut ui, ui::ProcSort::Nice)
                     }
@@ -259,12 +260,6 @@ fn run(
                     KeyCode::Char('5') if ui.view == ui::View::Proc => {
                         set_sort(&mut ui, ui::ProcSort::Io)
                     }
-                    KeyCode::Char('1') => set_view(&mut ui, ui::View::Cpu),
-                    KeyCode::Char('2') => set_view(&mut ui, ui::View::Mem),
-                    KeyCode::Char('3') => set_view(&mut ui, ui::View::Net),
-                    KeyCode::Char('4') => set_view(&mut ui, ui::View::Disk),
-                    KeyCode::Char('5') => set_view(&mut ui, ui::View::Proc),
-                    KeyCode::Char('6') => set_view(&mut ui, ui::View::Kernel),
                     KeyCode::Char('s') => {
                         let next = ui.sort_mode.next();
                         set_sort(&mut ui, next);
