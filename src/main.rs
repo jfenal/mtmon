@@ -77,7 +77,7 @@ fn main() {
             "--headless" => headless = true,
             "-h" | "--help" => {
                 print!(
-                    "mtmon 0.1.0 - a practical, modern tty monitor
+                    "mtmon 0.1.0 - Modern Terminal Monitor
 
 -i, --interval <secs>   sample interval in seconds (default 1, range 0.2-10)
 

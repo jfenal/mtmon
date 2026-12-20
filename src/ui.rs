@@ -194,12 +194,13 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 14] = [
+        const KEYS: [(&str, &str); 15] = [
             ("c / 1", "cpu view"),
             ("m / 2", "memory view"),
             ("n / 3", "network view"),
             ("d / 4", "disk view"),
             ("p / t / 5", "process view"),
+            ("k / 6", "kernel view"),
             ("s", "toggle sort by memory / cpu"),
             ("+ / =", "slower sampling (interval x2)"),
             ("-", "faster sampling (interval /2)"),
