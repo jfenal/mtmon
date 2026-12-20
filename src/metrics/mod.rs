@@ -168,11 +168,14 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
             pid: *pid,
             name: pr.name.clone(),
             state: pr.state,
+            priority: pr.priority,
+            nice: pr.nice,
             cpu_pct: prev
                 .and_then(|p| p.procs.get(pid))
                 .map(|t| proc::pct(*t, pr.ticks, dt, hz))
                 .unwrap_or(0.0),
             rss_kb: pr.rss_kb,
+            io_bytes: pr.io_bytes,
             cmd: pr.cmd.clone(),
         })
         .collect();

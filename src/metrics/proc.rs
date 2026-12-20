@@ -2,8 +2,11 @@
 pub struct ProcRaw {
     pub name: String,
     pub state: char,
+    pub priority: u32,
+    pub nice: i64,
     pub rss_kb: u64,
     pub ticks: u64,
+    pub io_bytes: u64,
     pub cmd: String,
 }
 
@@ -12,8 +15,11 @@ pub struct ProcInfo {
     pub pid: u32,
     pub name: String,
     pub state: char,
+    pub priority: u32,
+    pub nice: i64,
     pub cpu_pct: f64,
     pub rss_kb: u64,
+    pub io_bytes: u64,
     pub cmd: String,
 }
 
@@ -45,6 +51,8 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
     let utime: u64 = f[11].parse().unwrap_or(0);
     let stime: u64 = f[12].parse().unwrap_or(0);
     let ticks = utime + stime;
+    let priority: u32 = f.get(15).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let nice: i64 = f.get(16).and_then(|v| v.parse().ok()).unwrap_or(0);
     let rss_kb = std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|s| {
@@ -67,10 +75,38 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
     Some(ProcRaw {
         name,
         state,
+        priority,
+        nice,
         rss_kb,
         ticks,
+        io_bytes: read_io(pid),
         cmd,
     })
+}
+
+/// Sum of the process's real disk I/O (block-layer bytes from
+/// `/proc/PID/io`). Zero when unreadable — other users' processes require
+/// root, the same limitation as nmon's I/O sort.
+fn read_io(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/io"))
+        .ok()
+        .map(|s| parse_io(&s))
+        .unwrap_or(0)
+}
+
+fn parse_io(s: &str) -> u64 {
+    let mut total = 0u64;
+    for line in s.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if matches!(key, "read_bytes" | "write_bytes")
+            && let Ok(v) = value.trim().parse::<u64>()
+        {
+            total += v;
+        }
+    }
+    total
 }
 
 pub fn pct(prev_ticks: u64, cur_ticks: u64, dt: f64, hz: u64) -> f64 {
@@ -78,4 +114,25 @@ pub fn pct(prev_ticks: u64, cur_ticks: u64, dt: f64, hz: u64) -> f64 {
         return 0.0;
     }
     (100.0 * (cur_ticks.saturating_sub(prev_ticks)) as f64 / (hz as f64 * dt)).min(6400.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_io_sums_disk_bytes() {
+        let s = "rchar: 100\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_io(s), 4096 + 8192);
+    }
+
+    #[test]
+    fn parse_io_ignores_non_disk_fields() {
+        assert_eq!(parse_io("rchar: 100\nwchar: 50\nsyscr: 1\n"), 0);
+    }
+
+    #[test]
+    fn parse_io_malformed_is_ignored() {
+        assert_eq!(parse_io("read_bytes: not-a-number\nwrite_bytes: 7\n"), 7);
+    }
 }

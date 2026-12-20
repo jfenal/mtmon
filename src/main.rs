@@ -88,8 +88,13 @@ fn main() {
 views:
   c / 1  cpu        m / 2  memory     n / 3  network
   d / 4  disks      p / 5  processes  k / 6  kernel
-  s      sort processes by memory instead of cpu
   g      toggle pixel graphics (kitty protocol terminals)
+
+process view (p or 5):
+  s       cycle sort: nice, cpu, memory, i-o
+  1/3/4/5 sort processes: nice, cpu, memory, i-o
+  u       show full command lines instead of columns
+  Up/Down, PgUp/PgDn, Home/End: scroll the list
 
 other:
   --graphics         start with pixel graphics when supported
@@ -234,19 +239,54 @@ fn run(
                         ui.show_help = true;
                         ui.help_scroll = 0;
                     }
-                    KeyCode::Char('c') => ui.view = ui::View::Cpu,
-                    KeyCode::Char('m') => ui.view = ui::View::Mem,
-                    KeyCode::Char('n') => ui.view = ui::View::Net,
-                    KeyCode::Char('d') => ui.view = ui::View::Disk,
-                    KeyCode::Char('p') | KeyCode::Char('t') => ui.view = ui::View::Proc,
-                    KeyCode::Char('k') => ui.view = ui::View::Kernel,
-                    KeyCode::Char('1') => ui.view = ui::View::Cpu,
-                    KeyCode::Char('2') => ui.view = ui::View::Mem,
-                    KeyCode::Char('3') => ui.view = ui::View::Net,
-                    KeyCode::Char('4') => ui.view = ui::View::Disk,
-                    KeyCode::Char('5') => ui.view = ui::View::Proc,
-                    KeyCode::Char('6') => ui.view = ui::View::Kernel,
-                    KeyCode::Char('s') => ui.sort_by_mem = !ui.sort_by_mem,
+                    KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
+                    KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
+                    KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
+                    KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
+                    KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),
+                    KeyCode::Char('k') => set_view(&mut ui, ui::View::Kernel),
+                    // digits are view keys, except in the process view where
+                    // 1/3/4/5 are nmon's sort keys (2/6 stay view keys)
+                    KeyCode::Char('1') if ui.view == ui::View::Proc => {
+                        set_sort(&mut ui, ui::ProcSort::Nice)
+                    }
+                    KeyCode::Char('3') if ui.view == ui::View::Proc => {
+                        set_sort(&mut ui, ui::ProcSort::Cpu)
+                    }
+                    KeyCode::Char('4') if ui.view == ui::View::Proc => {
+                        set_sort(&mut ui, ui::ProcSort::Mem)
+                    }
+                    KeyCode::Char('5') if ui.view == ui::View::Proc => {
+                        set_sort(&mut ui, ui::ProcSort::Io)
+                    }
+                    KeyCode::Char('1') => set_view(&mut ui, ui::View::Cpu),
+                    KeyCode::Char('2') => set_view(&mut ui, ui::View::Mem),
+                    KeyCode::Char('3') => set_view(&mut ui, ui::View::Net),
+                    KeyCode::Char('4') => set_view(&mut ui, ui::View::Disk),
+                    KeyCode::Char('5') => set_view(&mut ui, ui::View::Proc),
+                    KeyCode::Char('6') => set_view(&mut ui, ui::View::Kernel),
+                    KeyCode::Char('s') => {
+                        let next = ui.sort_mode.next();
+                        set_sort(&mut ui, next);
+                    }
+                    KeyCode::Char('u') if ui.view == ui::View::Proc => {
+                        ui.args_mode = !ui.args_mode;
+                        ui.proc_scroll = 0;
+                    }
+                    KeyCode::Up if ui.view == ui::View::Proc => {
+                        ui.proc_scroll = ui.proc_scroll.saturating_sub(1)
+                    }
+                    KeyCode::Down if ui.view == ui::View::Proc => {
+                        ui.proc_scroll = ui.proc_scroll.saturating_add(1)
+                    }
+                    KeyCode::PageUp if ui.view == ui::View::Proc => {
+                        ui.proc_scroll = ui.proc_scroll.saturating_sub(ui.proc_rows.max(1))
+                    }
+                    KeyCode::PageDown if ui.view == ui::View::Proc => {
+                        ui.proc_scroll = ui.proc_scroll.saturating_add(ui.proc_rows.max(1))
+                    }
+                    KeyCode::Home if ui.view == ui::View::Proc => ui.proc_scroll = 0,
+                    KeyCode::End if ui.view == ui::View::Proc => ui.proc_scroll = usize::MAX,
                     KeyCode::Char('g') => {
                         if gfx.is_some() {
                             gfx_on = !gfx_on;
@@ -298,6 +338,16 @@ fn run(
 fn bump_interval(interval: &AtomicU64, factor: f64) {
     let cur = interval.load(Ordering::Relaxed) as f64;
     interval.store(((cur * factor) as u64).clamp(200, 10_000), Ordering::Relaxed);
+}
+
+fn set_view(ui: &mut Ui, view: ui::View) {
+    ui.view = view;
+    ui.proc_scroll = 0;
+}
+
+fn set_sort(ui: &mut Ui, sort: ui::ProcSort) {
+    ui.sort_mode = sort;
+    ui.proc_scroll = 0;
 }
 
 /// Renders CPU history as an RGBA bar graph, one pixel column per cell

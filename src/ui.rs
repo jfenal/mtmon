@@ -39,6 +39,40 @@ impl View {
     }
 }
 
+/// Sort mode of the process view, mirroring nmon's t-view sort keys.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcSort {
+    /// nmon key 1: nice, then priority (highest priority first).
+    Nice,
+    /// nmon key 3: CPU usage; the default.
+    #[default]
+    Cpu,
+    /// nmon key 4: resident memory.
+    Mem,
+    /// nmon key 5: disk I/O bytes.
+    Io,
+}
+
+impl ProcSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcSort::Nice => "nice",
+            ProcSort::Cpu => "cpu",
+            ProcSort::Mem => "memory",
+            ProcSort::Io => "i/o",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ProcSort::Nice => ProcSort::Cpu,
+            ProcSort::Cpu => ProcSort::Mem,
+            ProcSort::Mem => ProcSort::Io,
+            ProcSort::Io => ProcSort::Nice,
+        }
+    }
+}
+
 const HIST: usize = 180;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -46,7 +80,11 @@ const LABEL: Style = Style::new().fg(Color::Cyan);
 
 pub struct Ui {
     pub view: View,
-    pub sort_by_mem: bool,
+    pub sort_mode: ProcSort,
+    /// Process view shows command lines (nmon `u` args-only mode).
+    pub args_mode: bool,
+    /// First visible row of the process list; clamped when drawn.
+    pub proc_scroll: usize,
     pub show_help: bool,
     pub help_scroll: u16,
     /// Pixel graphics mode: suppresses the text sparkline so the pixel
@@ -54,6 +92,8 @@ pub struct Ui {
     pub graphics: bool,
     /// Cell region of the CPU history graph, for pixel overlay placement.
     pub graph_rect: Rect,
+    /// Visible process rows from the last draw; page size for scrolling.
+    pub proc_rows: usize,
     interval: Arc<AtomicU64>,
     host: String,
     cap: Option<(String, u64, u64, bool)>,
@@ -75,11 +115,14 @@ impl Ui {
             .unwrap_or_else(|_| "unknown".to_string());
         Self {
             view: View::Cpu,
-            sort_by_mem: false,
+            sort_mode: ProcSort::default(),
+            args_mode: false,
+            proc_scroll: 0,
             show_help: false,
             help_scroll: 0,
             graphics: false,
             graph_rect: Rect::default(),
+            proc_rows: 0,
             interval,
             host,
             cap: None,
@@ -207,19 +250,23 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 16] = [
+        const KEYS: [(&str, &str); 20] = [
             ("c / 1", "cpu view"),
             ("m / 2", "memory view"),
             ("n / 3", "network view"),
             ("d / 4", "disk view"),
             ("p / t / 5", "process view"),
             ("k / 6", "kernel view"),
-            ("s", "toggle sort by memory / cpu"),
+            ("s", "cycle process sort: nice, cpu, memory, i-o"),
+            ("1 3 4 5", "sort processes: nice, cpu, memory, i-o (process view)"),
+            ("u", "show command lines instead of columns (process view)"),
             ("g", "toggle pixel graphics (kitty protocol)"),
             ("+ / =", "slower sampling (interval x2)"),
             ("-", "faster sampling (interval /2)"),
             ("h / ?", "toggle this help"),
-            ("Up / Down", "scroll help"),
+            ("Up / Down", "scroll help or process list"),
+            ("PgUp / PgDn", "scroll process list by page"),
+            ("Home / End", "jump to start / end of process list"),
             ("q / Esc", "quit (or close this help)"),
             ("Ctrl-C", "quit"),
             ("", ""),
@@ -452,41 +499,89 @@ impl Ui {
         }
     }
 
-    fn draw_proc(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let sort = if self.sort_by_mem {
-            "memory"
-        } else {
-            "cpu"
-        };
-        let block = Block::bordered().title(format!(" processes (by {sort}, s to toggle) "));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+    fn draw_proc(&mut self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
         let Some(s) = snap else {
+            let block = Block::bordered().title(" processes ");
+            let inner = block.inner(area);
+            f.render_widget(block, area);
             f.render_widget(Paragraph::new(" collecting..."), inner);
             return;
         };
         let mut procs = s.procs.clone();
-        if self.sort_by_mem {
-            procs.sort_by_key(|a| std::cmp::Reverse(a.rss_kb));
+        match self.sort_mode {
+            ProcSort::Nice => procs.sort_by(|a, b| {
+                a.nice
+                    .cmp(&b.nice)
+                    .then(a.priority.cmp(&b.priority))
+                    .then(a.pid.cmp(&b.pid))
+            }),
+            ProcSort::Cpu => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
+            ProcSort::Mem => procs.sort_by_key(|a| std::cmp::Reverse(a.rss_kb)),
+            ProcSort::Io => procs.sort_by_key(|a| std::cmp::Reverse(a.io_bytes)),
         }
-        let cmd_w = inner.width.saturating_sub(48) as usize;
-        let mut lines = vec![Line::from(Span::styled(
+
+        // Block::inner is pure, so bounds are known before the titled block
+        // is rendered (the title carries the scroll position).
+        let inner = Block::bordered().inner(area);
+        let rows = inner.height.saturating_sub(1) as usize; // header row
+        self.proc_rows = rows;
+        let max_scroll = procs.len().saturating_sub(rows);
+        self.proc_scroll = self.proc_scroll.min(max_scroll);
+        let title = if self.proc_scroll > 0 {
             format!(
-                "{:>7} {:<20}{:>6}{:>9} {:^1} {}",
-                "PID", "NAME", "CPU%", "MEM", "S", "COMMAND"
-            ),
-            DIM,
-        ))];
-        for p in procs.iter().take(inner.height.saturating_sub(1) as usize) {
-            lines.push(Line::from(format!(
-                "{:>7} {:<20}{:>5.1} {:>8}  {:^1} {}",
-                p.pid,
-                truncate(&p.name, 20),
-                p.cpu_pct,
-                fmt_kb(p.rss_kb),
-                p.state,
-                truncate(&p.cmd, cmd_w),
-            )));
+                " processes (by {}, {}-{}) ",
+                self.sort_mode.label(),
+                self.proc_scroll + 1,
+                (self.proc_scroll + rows).min(procs.len())
+            )
+        } else {
+            format!(" processes (by {}) ", self.sort_mode.label())
+        };
+        let block = Block::bordered().title(title);
+        f.render_widget(block, area);
+
+        let visible = &procs[self.proc_scroll..];
+        let (header, prefix) = if self.args_mode {
+            // nmon args-only mode: PID, %CPU, resident size, full command.
+            (
+                format!("{:>7} {:>5} {:>8} {}", "PID", "CPU%", "MEM", "COMMAND"),
+                23usize,
+            )
+        } else {
+            (
+                format!(
+                    "{:>7} {:<16} {:>3} {:>3} {:^2} {:>5} {:>8} {:>8} {}",
+                    "PID", "NAME", "PRI", "NI", "ST", "CPU%", "MEM", "IO", "COMMAND"
+                ),
+                61usize,
+            )
+        };
+        let cmd_w = inner.width.saturating_sub(prefix as u16) as usize;
+        let mut lines = vec![Line::from(Span::styled(header, DIM))];
+        for p in visible.iter().take(rows) {
+            let row = if self.args_mode {
+                format!(
+                    "{:>7} {:>5.1} {:>8} {}",
+                    p.pid,
+                    p.cpu_pct,
+                    fmt_kb(p.rss_kb),
+                    truncate(&p.cmd, cmd_w),
+                )
+            } else {
+                format!(
+                    "{:>7} {:<16} {:>3} {:>3} {:^2} {:>5.1} {:>8} {:>8} {}",
+                    p.pid,
+                    truncate(&p.name, 16),
+                    p.priority,
+                    p.nice,
+                    p.state,
+                    p.cpu_pct,
+                    fmt_kb(p.rss_kb),
+                    fmt_bytes(p.io_bytes),
+                    truncate(&p.cmd, cmd_w),
+                )
+            };
+            lines.push(Line::from(row));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -577,6 +672,18 @@ fn fmt_kb(kb: u64) -> String {
         format!("{:.2} GB", kb as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.1} TB", kb as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_bytes(b: u64) -> String {
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.0} KB", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
 
