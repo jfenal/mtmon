@@ -2,11 +2,15 @@
 name = "mtmon"
 version = "0.1.0"
 edition = "2024"
-description = "A practical, modern tty system monitor"
+description = "Modern Terminal Monitor"
 license = "MIT"
 
 [dependencies]
 ratatui = "0.29"
+ratatui-graphics = { path = "ratatui-graphics" }
+
+[workspace]
+members = ["ratatui-graphics"]
 
 [profile.release]
 strip = true
