@@ -9,12 +9,14 @@ use std::{
 
 pub mod cpu;
 pub mod disk;
+pub mod kernel;
 pub mod mem;
 pub mod net;
 pub mod proc;
 
 use cpu::Counters;
 use disk::DiskCounters;
+use kernel::KernelCounters;
 use net::NetCounters;
 
 #[derive(Clone, Debug)]
@@ -26,6 +28,7 @@ pub struct Snapshot {
     pub procs: Vec<proc::ProcInfo>,
     pub uptime_secs: f64,
     pub load: [f64; 3],
+    pub kernel: kernel::KernelSample,
 }
 
 #[derive(Default)]
@@ -34,6 +37,7 @@ struct Prev {
     net: Vec<(String, NetCounters)>,
     disk: Vec<(String, DiskCounters)>,
     procs: HashMap<u32, u64>,
+    kernel: KernelCounters,
     at: Option<Instant>,
 }
 
@@ -46,6 +50,7 @@ struct Raw {
     procs: Vec<(u32, proc::ProcRaw)>,
     uptime: f64,
     load: [f64; 3],
+    kernel: KernelCounters,
 }
 
 pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>) {
@@ -60,6 +65,7 @@ pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>)
             net: raw.net,
             disk: raw.disk,
             procs: raw.procs.iter().map(|(pid, p)| (*pid, p.ticks)).collect(),
+            kernel: raw.kernel,
             at: Some(Instant::now()),
         };
         std::thread::sleep(Duration::from_millis(interval.load(Ordering::Relaxed)));
@@ -85,6 +91,7 @@ fn collect() -> Raw {
         procs: proc::read(),
         uptime: read_uptime(),
         load: read_loadavg(),
+        kernel: kernel::read(),
     }
 }
 
@@ -172,6 +179,11 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
     procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
     procs.truncate(512);
 
+    let kernel = match prev {
+        Some(p) => kernel::rate(&p.kernel, &raw.kernel, dt),
+        None => kernel::KernelSample::default(),
+    };
+
     Snapshot {
         cpu: cpu::CpuSample { total, per_core },
         mem: raw.mem,
@@ -180,6 +192,7 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         procs,
         uptime_secs: raw.uptime,
         load: raw.load,
+        kernel,
     }
 }
 
