@@ -132,9 +132,10 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         .filter(|d| *d > 0.0)
         .unwrap_or(1.0);
 
-    let (total, per_core) = match prev {
+    let (total, per_core, parts) = match prev {
         Some(p) if p.cpus.len() == raw.cpus.len() && !raw.cpus.is_empty() => {
             let total = cpu::pct(&p.cpus[0], &raw.cpus[0]);
+            let parts = cpu::parts(&p.cpus[0], &raw.cpus[0]);
             let cores: Vec<f64> = raw
                 .cpus
                 .iter()
@@ -142,9 +143,13 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
                 .enumerate()
                 .map(|(i, c)| p.cpus.get(i + 1).map(|pc| cpu::pct(pc, c)).unwrap_or(0.0))
                 .collect();
-            (total, cores)
+            (total, cores, parts)
         }
-        _ => (0.0, vec![0.0; raw.cpus.len().saturating_sub(1)]),
+        _ => (
+            0.0,
+            vec![0.0; raw.cpus.len().saturating_sub(1)],
+            cpu::Parts::default(),
+        ),
     };
 
     let net: Vec<net::NetDev> = raw
@@ -246,7 +251,11 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
     };
 
     Snapshot {
-        cpu: cpu::CpuSample { total, per_core },
+        cpu: cpu::CpuSample {
+            total,
+            per_core,
+            parts,
+        },
         mem: raw.mem,
         vmstat,
         freqs: raw.freqs.clone(),

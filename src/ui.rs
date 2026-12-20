@@ -14,7 +14,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::metrics::{disk, net, nfs, Snapshot};
+use crate::metrics::{cpu, disk, net, nfs, Snapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -85,6 +85,64 @@ impl ProcSort {
 
 const HIST: usize = 180;
 
+/// Time constants of the rolling averages behind nmon's `l` key, in seconds.
+const LONG_TAU: [f64; 3] = [60.0, 300.0, 900.0];
+const LONG_LABELS: [&str; 3] = ["1m", "5m", "15m"];
+
+/// Rolling 1/5/15-minute CPU averages. Exponentially weighted so the window
+/// is expressed in *time* rather than samples: the sampling interval can be
+/// changed at runtime with `+`/`-` and the averages stay meaningful.
+#[derive(Clone, Debug, Default)]
+pub struct LongAvg {
+    /// Whole-machine average, `[1m, 5m, 15m]`.
+    pub total: [f64; 3],
+    /// Per-core averages, same order.
+    pub per_core: Vec<[f64; 3]>,
+    primed: bool,
+}
+
+impl LongAvg {
+    /// Fold one instantaneous sample in. The first sample (and any sample
+    /// after a core-count change) seeds the averages instead of easing them
+    /// up from zero, which would take a quarter of an hour.
+    fn update(&mut self, dt: f64, total: f64, cores: &[f64]) {
+        let resized = self.per_core.len() != cores.len();
+        if resized {
+            self.per_core = vec![[0.0; 3]; cores.len()];
+        }
+        if !self.primed && !resized && total <= 0.0 && cores.iter().all(|c| *c <= 0.0) {
+            // The first snapshot after startup has no previous counters to
+            // diff against, so everything reads zero. Ignore it rather than
+            // seeding the averages at zero.
+            return;
+        }
+        let seed = !self.primed || resized;
+        self.primed = true;
+        let step = |slot: &mut [f64; 3], v: f64| {
+            for (a, tau) in slot.iter_mut().zip(LONG_TAU) {
+                if seed {
+                    *a = v;
+                } else {
+                    *a += (1.0 - (-dt / tau).exp()) * (v - *a);
+                }
+            }
+        };
+        step(&mut self.total, total);
+        for (slot, c) in self.per_core.iter_mut().zip(cores) {
+            step(slot, *c);
+        }
+    }
+
+    fn fmt_total(&self) -> String {
+        LONG_LABELS
+            .iter()
+            .zip(self.total)
+            .map(|(l, v)| format!("{l} {:>5.1}", nz(v)))
+            .collect::<Vec<_>>()
+            .join("  ")
+    }
+}
+
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const LABEL: Style = Style::new().fg(Color::Cyan);
 
@@ -110,6 +168,11 @@ pub struct Ui {
     pub disk_groups: Vec<disk::DiskGroup>,
     /// `-g auto`: derive one group per whole disk from the disk list.
     pub disk_groups_auto: bool,
+    /// CPU view `C`: one thin bar per core, several cores per row.
+    pub cpu_wide: bool,
+    /// CPU view `l`: show the rolling 1/5/15-minute averages.
+    pub long_avg: bool,
+    long: LongAvg,
     interval: Arc<AtomicU64>,
     host: String,
     cap: Option<(String, u64, u64, bool)>,
@@ -142,6 +205,9 @@ impl Ui {
             help_rows: 0,
             disk_groups: Vec::new(),
             disk_groups_auto: false,
+            cpu_wide: false,
+            long_avg: false,
+            long: LongAvg::default(),
             interval,
             host,
             cap: None,
@@ -169,6 +235,8 @@ impl Ui {
 
     pub fn push_history(&mut self, snap: &Option<Snapshot>) {
         let Some(s) = snap else { return };
+        let dt = self.interval.load(Ordering::Relaxed) as f64 / 1000.0;
+        self.long.update(dt, s.cpu.total, &s.cpu.per_core);
         let push = |q: &mut VecDeque<u64>, v: u64| {
             if q.len() == HIST {
                 q.pop_front();
@@ -274,8 +342,10 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 25] = [
+        const KEYS: [(&str, &str); 27] = [
             ("c", "cpu view"),
+            ("C", "cpu wide view: one bar per core, all cores on screen"),
+            ("l", "long-term 1/5/15 minute cpu averages (cpu view)"),
             ("m", "memory view"),
             ("M", "per-core MHz view"),
             ("n", "network view"),
@@ -348,51 +418,100 @@ impl Ui {
     }
 
     fn draw_cpu(&mut self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        // 7 = 2 border rows + sparkline (2) + total line + breakdown bar +
+        // breakdown numbers. The sparkline height is pinned so `graph_rect`
+        // (and therefore the pixel graph) never changes size.
         let [top, cores] =
-            Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
+            Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
 
         let total = snap.as_ref().map(|s| s.cpu.total).unwrap_or(0.0);
         let block = Block::bordered().title(format!(" cpu {total:.1}% "));
         let inner = block.inner(top);
         f.render_widget(block, top);
-        let [spark, lbl] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let [spark, lbl, cbar, cnum] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
         self.graph_rect = spark;
         if !self.graphics {
             let data: Vec<u64> = self.hist_cpu.iter().copied().collect();
             f.render_widget(Sparkline::default().data(data), spark);
         }
+        let mut total_line = vec![
+            Span::styled(" total ", LABEL),
+            Span::styled(
+                format!("{total:5.1}%   "),
+                Style::new().fg(pct_color(total)),
+            ),
+        ];
+        if self.long_avg {
+            total_line.push(Span::styled(
+                format!("  {}   ", self.long.fmt_total()),
+                DIM,
+            ));
+        }
         let load = snap
             .as_ref()
             .map(|s| format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]))
             .unwrap_or_else(|| "- - -".to_string());
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" total ", LABEL),
-                Span::styled(format!("{total:5.1}%   "), Style::new().fg(pct_color(total))),
-                Span::styled(" load ", LABEL),
-                Span::raw(load),
-            ])),
-            lbl,
-        );
+        total_line.push(Span::styled(" load ", LABEL));
+        total_line.push(Span::raw(load));
+        f.render_widget(Paragraph::new(Line::from(total_line)), lbl);
 
-        let block = Block::bordered().title(" cores ");
-        let inner = block.inner(cores);
-        f.render_widget(block, cores);
+        let parts = snap.as_ref().map(|s| s.cpu.parts).unwrap_or_default();
+        f.render_widget(
+            Paragraph::new(cpu_stacked_bar(&parts, cbar.width as usize)),
+            cbar,
+        );
+        f.render_widget(Paragraph::new(cpu_parts_line(&parts)), cnum);
+
         let per_core: Vec<f64> = snap
             .as_ref()
             .map(|s| s.cpu.per_core.clone())
             .unwrap_or_default();
-        let bar_w = inner.width.saturating_sub(14) as usize;
+        if self.cpu_wide {
+            self.draw_cpu_wide(f, cores, &per_core);
+        } else {
+            self.draw_cpu_list(f, cores, &per_core);
+        }
+    }
+
+    /// One line per core: index, bar, instantaneous %, and (with `l`) the
+    /// rolling 1-minute average.
+    fn draw_cpu_list(&self, f: &mut Frame, area: Rect, per_core: &[f64]) {
+        let title = if self.long_avg {
+            " cores  (inst / 1m avg) "
+        } else {
+            " cores "
+        };
+        let block = Block::bordered().title(title.to_string());
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let avg_w = if self.long_avg { 12 } else { 0 };
+        let bar_w = inner.width.saturating_sub(14 + avg_w as u16) as usize;
         let mut lines: Vec<Line> = per_core
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled(format!("cpu{i:<3} "), DIM),
                     Span::styled(bar(*p, bar_w), Style::new().fg(pct_color(*p))),
-                    Span::styled(format!(" {:>5.1}%", p), Style::new().fg(pct_color(*p))),
-                ])
+                    Span::styled(
+                        format!(" {:>5.1}%", p),
+                        Style::new().fg(pct_color(*p)),
+                    ),
+                ];
+                if self.long_avg {
+                    let a = self.long.per_core.get(i).map(|a| a[0]).unwrap_or(0.0);
+                    spans.push(Span::styled(
+                        format!("  avg {:>5.1}%", nz(a)),
+                        DIM,
+                    ));
+                }
+                Line::from(spans)
             })
             .collect();
         if inner.height > 0 && lines.len() > inner.height as usize {
@@ -402,6 +521,72 @@ impl Ui {
                 format!("... +{extra} more cores"),
                 DIM,
             )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// nmon's `C` view: every core as a thin vertical bar with several cores
+    /// sharing a row, so a 128-core box still fits on one screen.
+    fn draw_cpu_wide(&self, f: &mut Frame, area: Rect, per_core: &[f64]) {
+        let block = Block::bordered().title(format!(" cpu wide  {} cores ", per_core.len()));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if per_core.is_empty() {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        }
+        // one column = 3-char bar (centred on col 2) + 2 blank gutters
+        const COL: usize = 5;
+        let label_rows = if self.long_avg { 3 } else { 2 };
+        let cols = (inner.width as usize / COL).max(1);
+        let groups: Vec<&[f64]> = per_core.chunks(cols).collect();
+        // each group costs `h` bar rows plus its label rows
+        let h = (inner.height as usize)
+            .saturating_sub(groups.len() * label_rows)
+            .div_euclid(groups.len())
+            .clamp(1, 12);
+
+        let mut lines: Vec<Line> = Vec::new();
+        for (g, group) in groups.iter().enumerate() {
+            let base = g * cols;
+            for r in (0..h).rev() {
+                lines.push(Line::from(
+                    group
+                        .iter()
+                        .map(|p| Span::styled(wide_cell(*p, h, r), Style::new().fg(pct_color(*p))))
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            lines.push(Line::from(
+                group
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| Span::styled(format!(" {:>3} ", base + i), DIM))
+                    .collect::<Vec<_>>(),
+            ));
+            lines.push(Line::from(
+                group
+                    .iter()
+                    .map(|p| {
+                        Span::styled(
+                            format!("{:^5}", format!("{:.0}", nz(*p))),
+                            Style::new().fg(pct_color(*p)),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            if self.long_avg {
+                lines.push(Line::from(
+                    group
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            let a = self.long.per_core.get(base + i).map(|a| a[0]).unwrap_or(0.0);
+                            Span::styled(format!("{:^5}", format!("{:.0}", nz(a))), DIM)
+                        })
+                        .collect::<Vec<_>>(),
+                ));
+            }
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -1212,6 +1397,95 @@ fn nz(v: f64) -> f64 {
 fn bar(pct: f64, width: usize) -> String {
     let n = ((pct.clamp(0.0, 100.0) / 100.0) * width as f64) as usize;
     "█".repeat(n) + &"░".repeat(width.saturating_sub(n))
+}
+
+/// One cell of a wide-view column: 5 chars wide with the bar character
+/// centred. `r` counts up from the bottom row, so the bar fills upwards.
+fn wide_cell(pct: f64, h: usize, r: usize) -> String {
+    let p = pct.clamp(0.0, 100.0);
+    let full = (p / 100.0 * h as f64) as usize;
+    let ch = if r < full {
+        '#'
+    } else if r == full && p > 0.0 && full < h {
+        // partially filled bottom cell
+        '.'
+    } else {
+        ' '
+    };
+    format!(" {ch}  ")
+}
+
+/// Stacked bar of the whole machine split by state, in nmon's `c` order.
+/// guest/guest_nice are omitted: the kernel already counts them in `user`.
+fn cpu_stacked_bar(p: &cpu::Parts, width: usize) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+    let segs = [
+        (p.user, Color::Blue),
+        (p.nice, Color::Cyan),
+        (p.system, Color::Red),
+        (p.irq, Color::Yellow),
+        (p.softirq, Color::LightYellow),
+        (p.iowait, Color::Magenta),
+        (p.steal, Color::LightRed),
+        (p.idle, Color::DarkGray),
+    ];
+    let sum: f64 = segs.iter().map(|(v, _)| nz(*v)).sum::<f64>();
+    if sum <= 0.0 {
+        return Line::from(Span::styled("░".repeat(width), DIM));
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for (i, (v, color)) in segs.iter().enumerate() {
+        // the last segment soaks up rounding slack so the bar always fills
+        let n = if i + 1 == segs.len() {
+            width - used
+        } else {
+            (nz(*v) / sum * width as f64).round() as usize
+        };
+        let n = n.min(width - used);
+        if n == 0 {
+            continue;
+        }
+        used += n;
+        spans.push(Span::styled("█".repeat(n), Style::new().fg(*color)));
+    }
+    Line::from(spans)
+}
+
+/// Numbers behind the stacked bar, with steal and guest called out.
+fn cpu_parts_line(p: &cpu::Parts) -> Line<'static> {
+    let num = |v: f64| format!("{:>5.1}  ", nz(v));
+    Line::from(vec![
+        Span::styled("user ", DIM),
+        Span::raw(num(p.user)),
+        Span::styled("nice ", DIM),
+        Span::raw(num(p.nice)),
+        Span::styled("sys ", DIM),
+        Span::raw(num(p.system)),
+        Span::styled("irq ", DIM),
+        Span::styled(num(p.irq), Style::new().fg(Color::Yellow)),
+        Span::styled("sirq ", DIM),
+        Span::styled(num(p.softirq), Style::new().fg(Color::LightYellow)),
+        Span::styled("iowait ", DIM),
+        Span::styled(num(p.iowait), Style::new().fg(Color::Magenta)),
+        Span::styled("steal ", DIM),
+        Span::styled(
+            num(p.steal),
+            Style::new().fg(if p.steal > 0.5 {
+                Color::LightRed
+            } else {
+                Color::Reset
+            }),
+        ),
+        Span::styled("guest ", DIM),
+        Span::raw(num(p.guest)),
+        Span::styled("gnice ", DIM),
+        Span::raw(num(p.guest_nice)),
+        Span::styled("idle ", DIM),
+        Span::raw(format!("{:>5.1}", nz(p.idle))),
+    ])
 }
 
 fn truncate(s: &str, max: usize) -> String {

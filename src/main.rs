@@ -109,6 +109,10 @@ views:
   j      filesystems  p / t  processes    k      kernel
   g      pixel graphics (kitty protocol)
 
+cpu view:
+  C      wide view: one bar per core, all cores on screen
+  l      long-term 1/5/15 minute averages
+
 disk groups (-g):
   -g auto              one group per whole disk
   -g <file>            nmon group file: 'name disk1 disk2 ...' per line
@@ -282,6 +286,8 @@ fn run(
                         ui.help_scroll = 0;
                     }
                     KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
+                    KeyCode::Char('C') => ui.cpu_wide = !ui.cpu_wide,
+                    KeyCode::Char('l') => ui.long_avg = !ui.long_avg,
                     KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
                     KeyCode::Char('M') => set_view(&mut ui, ui::View::Mhz),
                     KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
