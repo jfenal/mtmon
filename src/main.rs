@@ -96,8 +96,24 @@ fn run(interval_ms: u64) -> io::Result<()> {
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     break;
                 }
+                if ui.show_help {
+                    match key.code {
+                        KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Char('q') => {
+                            ui.show_help = false;
+                        }
+                        KeyCode::Esc => ui.show_help = false,
+                        KeyCode::Down => ui.help_scroll = ui.help_scroll.saturating_add(1),
+                        KeyCode::Up => ui.help_scroll = ui.help_scroll.saturating_sub(1),
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('h') | KeyCode::Char('?') => {
+                        ui.show_help = true;
+                        ui.help_scroll = 0;
+                    }
                     KeyCode::Char('c') => ui.view = ui::View::Cpu,
                     KeyCode::Char('m') => ui.view = ui::View::Mem,
                     KeyCode::Char('n') => ui.view = ui::View::Net,

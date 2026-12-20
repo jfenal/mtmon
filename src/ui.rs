@@ -45,6 +45,8 @@ const LABEL: Style = Style::new().fg(Color::Cyan);
 pub struct Ui {
     pub view: View,
     pub sort_by_mem: bool,
+    pub show_help: bool,
+    pub help_scroll: u16,
     interval: Arc<AtomicU64>,
     host: String,
     hist_cpu: VecDeque<u64>,
@@ -63,6 +65,8 @@ impl Ui {
         Self {
             view: View::Cpu,
             sort_by_mem: false,
+            show_help: false,
+            help_scroll: 0,
             interval,
             host,
             hist_cpu: VecDeque::new(),
@@ -120,6 +124,9 @@ impl Ui {
             View::Proc => self.draw_proc(f, content, snap),
         }
         self.draw_footer(f, footer);
+        if self.show_help {
+            self.draw_help(f);
+        }
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
@@ -149,10 +156,59 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let line = Line::from(Span::styled(
-            " c:cpu  m:mem  n:net  d:disk  p:procs  s:sort  +/-:interval  q:quit ",
+            " c:cpu  m:mem  n:net  d:disk  p:procs  s:sort  +/-:interval  h:help  q:quit ",
             DIM,
         ));
         f.render_widget(Paragraph::new(line), area);
+    }
+
+    fn draw_help(&mut self, f: &mut Frame) {
+        const KEYS: [(&str, &str); 14] = [
+            ("c / 1", "cpu view"),
+            ("m / 2", "memory view"),
+            ("n / 3", "network view"),
+            ("d / 4", "disk view"),
+            ("p / t / 5", "process view"),
+            ("s", "toggle sort by memory / cpu"),
+            ("+ / =", "slower sampling (interval x2)"),
+            ("-", "faster sampling (interval /2)"),
+            ("h / ?", "toggle this help"),
+            ("Up / Down", "scroll help"),
+            ("q / Esc", "quit (or close this help)"),
+            ("Ctrl-C", "quit"),
+            ("", ""),
+            ("-i <secs>", "set sampling interval at startup (0.2-10s)"),
+        ];
+
+        let key_w = KEYS.iter().map(|(k, _)| k.len()).max().unwrap_or(8);
+        let desc_w = KEYS.iter().map(|(_, d)| d.len()).max().unwrap_or(30) as u16;
+        let h = KEYS.len() as u16 + 2;
+        let w = key_w as u16 + desc_w + 6;
+        let area = Rect {
+            x: f.area().x.saturating_add(f.area().width.saturating_sub(w) / 2),
+            y: f.area().y.saturating_add(f.area().height.saturating_sub(h) / 2),
+            width: w.min(f.area().width),
+            height: h.min(f.area().height),
+        };
+
+        let block = Block::bordered().title(" mtmon help ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let max_scroll = KEYS.len().saturating_sub(1) as u16;
+        self.help_scroll = self.help_scroll.min(max_scroll);
+        let lines: Vec<Line> = KEYS
+            .iter()
+            .skip(self.help_scroll as usize)
+            .take(inner.height as usize)
+            .map(|(k, d)| {
+                Line::from(vec![
+                    Span::styled(format!(" {k:<key_w$}  "), LABEL),
+                    Span::raw(*d),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn draw_cpu(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
