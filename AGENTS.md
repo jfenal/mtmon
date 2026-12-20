@@ -19,57 +19,40 @@ Features are tracked as GitHub issues and built one issue at a time.
 | `ratatui-graphics/` | graphics library crate (kitty protocol probe/encode/transmit) |
 | `Makefile` | `make install` (defaults to `~/.cargo`, honors `DESTDIR`), `uninstall`, `clean` |
 
-`ratatui-graphics` is currently a **workspace member** of mtmon, but it is a
-separate project in waiting: the agreed structure is for it to live in its own
-repository and be pinned into mtmon as a **git submodule** at the same path.
-The crate has been audited and prepared for that split (see below); the split
-itself has **not** been executed yet and requires explicit user approval
-because it touches GitHub.
+`ratatui-graphics` is a **git submodule**: it lives in its own repository
+(`https://github.com/jfenal/ratatui-graphics`, private, like mtmon), pinned
+at the same path and consumed by mtmon through the path dependency. The split
+was executed on 2026-12-20 (mtmon commit `3e0f835`); the crate's history was
+extracted from this repo. Clone with `git clone --recurse-submodules`, or run
+`git submodule update --init` afterwards.
 
-## ratatui-graphics split plan
+The submodule stays a **workspace member** of mtmon. Do **not** add a
+`[workspace]` table to the crate's `Cargo.toml` — cargo rejects workspace
+members that declare their own workspace root. A lone crate without a
+`[workspace]` key is its own workspace root, so the crate still builds and
+tests standalone inside its own repository.
 
-- **Target repo:** `https://github.com/jfenal/ratatui-graphics` (does not
-  exist yet).
-- **Arrangement:** git submodule at `ratatui-graphics/`, consumed by mtmon via
-  the existing path dependency.
-- **Readiness (done):** no path dependencies, no reference to mtmon anywhere
-  in the crate except the `repository` field; full public API docs; crate
-  README, LICENSE, publish metadata (`keywords`, `categories`, `readme`);
-  runnable doctest; verified to build and test standalone outside the
-  workspace.
+## ratatui-graphics submodule workflow
 
-### Split procedure (only with explicit user go-ahead)
+The split is done; the arrangement to maintain is:
 
-1. Create the empty GitHub repo `jfenal/ratatui-graphics` (MIT).
-2. Extract the crate's history from mtmon and push it as `main`:
-
-   ```sh
-   git subtree split --prefix=ratatui-graphics --branch split/ratatui-graphics
-   git push https://github.com/jfenal/ratatui-graphics split/ratatui-graphics:main
-   ```
-
-   (A fresh history without extraction is an acceptable fallback for a young
-   crate, but ask first.)
-3. Replace the directory with the submodule:
-
-   ```sh
-   git rm -r ratatui-graphics
-   git submodule add https://github.com/jfenal/ratatui-graphics ratatui-graphics
-   ```
-
-4. Root `Cargo.toml`: keep `ratatui-graphics = { path = "ratatui-graphics" }`
-   and the workspace `members` entry — a submodule path works as a member.
-   **Do not** add a `[workspace]` table to the crate's `Cargo.toml` while it
-   is a member of mtmon's workspace (cargo rejects that). A lone crate with no
-   `[workspace]` key is its own workspace root, so the submodule repo still
-   builds standalone.
-5. Update the crate's `Cargo.toml` field to
-   `repository = "https://github.com/jfenal/ratatui-graphics"`.
-6. Push the crate repo **first**, then commit the submodule pointer in mtmon
-   (otherwise the pointer references an unpushed commit).
-7. Document `git clone --recurse-submodules` in the READMEs once mtmon has
-   one (issue #13), and add `submodule update --init` to any future CI (issue
-   #12).
+- Crate changes are made **in the crate's own repository**: edit the files
+  under `ratatui-graphics/`, commit there, and push to
+  `jfenal/ratatui-graphics`. Then advance mtmon's pointer:
+  `git add ratatui-graphics && git commit -m "..."`.
+- Push the crate commit **before** committing the pointer in mtmon —
+  otherwise the pointer references an unpushed commit and breaks other
+  clones.
+- Verify the crate standalone before pushing it (`cd ratatui-graphics &&
+  cargo test && cargo clippy -- -D warnings`); it must remain buildable
+  without mtmon present.
+- Public API changes (`Graphics::{detect,new,draw,clear}`, `Support`) need a
+  version bump and an mtmon compatibility check.
+- The crate repo is private, matching mtmon. Never make it public, or
+  create/push/modify repos or issues, without explicit user instruction.
+- When mtmon gets a README (issue #13), document
+  `git clone --recurse-submodules`; any future CI (issue #12) needs
+  `submodule update --init`.
 
 ## Crossover rules
 
@@ -88,11 +71,9 @@ Hard rules:
   types, or assumptions. If a change needs mtmon context, it belongs in mtmon.
 - mtmon consumes the crate **only** through its public API. No reaching into
   internals, no patching the submodule from the parent repo.
-- While the crate lives inside mtmon (current state), crate changes go through
-  normal mtmon branches/commits. After the split, crate changes go through the
-  crate's own repository; mtmon only advances the submodule pointer.
-- Before committing crate changes, run the standalone check (below) to keep the
-  split viable.
+- Crate changes go through the crate's own repository (see the submodule
+  workflow above); mtmon only advances the submodule pointer.
+- Before pushing crate changes, run the standalone check (below).
 
 ## Build and test
 
@@ -109,11 +90,11 @@ Gotchas:
 - The TUI cannot run from a sandboxed shell: no controlling tty means
   `enable_raw_mode()` fails with ENXIO. Test the live UI through a pty
   (`pty.fork` + `TIOCSWINSZ`); see issue #12 for the harness plan.
-- Split simulation (run before committing crate changes):
+- Standalone crate check (run before pushing crate changes — the submodule
+  builds on its own):
 
   ```sh
-  rm -rf /tmp/rg-split && cp -r ratatui-graphics /tmp/rg-split
-  cd /tmp/rg-split && cargo test && cargo clippy -- -D warnings && cargo publish --dry-run
+  cd ratatui-graphics && cargo test && cargo clippy -- -D warnings && cargo publish --dry-run
   ```
 
 - `gh issue close` has no `-q` flag; use `--reason completed --comment "..."`.
