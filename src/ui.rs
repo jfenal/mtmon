@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -7,10 +7,11 @@ use std::{
 };
 
 use ratatui::{
+    buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Paragraph, Sparkline},
+    widgets::{Block, Borders, Paragraph, Sparkline},
     Frame,
 };
 
@@ -143,6 +144,48 @@ impl LongAvg {
     }
 }
 
+/// High-water marks tracked since the last reset (nmon `0`), mirroring nmon's
+/// `cpu_peak` / `disk_busy_peak[]` / `net_read_peak` / `net_write_peak` arrays.
+///
+/// nmon paints CPU and disk peaks as a `>` marker on the plot line. ratatui's
+/// `Sparkline` is a built-in widget we cannot annotate, and mtmon's disk and
+/// network panels are tables rather than plots, so the peaks are surfaced as
+/// text columns and titles instead. Same information, no marker glyph.
+#[derive(Clone, Debug, Default)]
+pub struct Peaks {
+    /// Busiest whole-machine CPU seen, in percent.
+    pub cpu: f64,
+    /// Busiest %busy per disk, keyed by device name.
+    pub disk_busy: HashMap<String, f64>,
+    /// Peak receive rate per interface, in bytes/s.
+    pub net_rx: HashMap<String, f64>,
+    /// Peak transmit rate per interface, in bytes/s.
+    pub net_tx: HashMap<String, f64>,
+}
+
+impl Peaks {
+    fn update(&mut self, s: &Snapshot) {
+        self.cpu = self.cpu.max(s.cpu.total);
+        for d in &s.disk {
+            let e = self.disk_busy.entry(d.name.clone()).or_insert(0.0);
+            *e = e.max(d.busy_pct);
+        }
+        for d in &s.net {
+            let rx = self.net_rx.entry(d.name.clone()).or_insert(0.0);
+            *rx = rx.max(d.rx_bps);
+            let tx = self.net_tx.entry(d.name.clone()).or_insert(0.0);
+            *tx = tx.max(d.tx_bps);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cpu = 0.0;
+        self.disk_busy.clear();
+        self.net_rx.clear();
+        self.net_tx.clear();
+    }
+}
+
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const LABEL: Style = Style::new().fg(Color::Cyan);
 
@@ -172,6 +215,19 @@ pub struct Ui {
     pub cpu_wide: bool,
     /// CPU view `l`: show the rolling 1/5/15-minute averages.
     pub long_avg: bool,
+    /// `b`: monochrome. Colours are stripped from the finished buffer rather
+    /// than threaded through every styled span, so bold and dim survive and
+    /// the layout still reads. Also keeps 24-bit escape sequences off slow
+    /// SSH links.
+    pub bw: bool,
+    /// `B`: drop the panel borders in favour of a rule under each title, the
+    /// way nmon draws when its box option is off.
+    pub no_box: bool,
+    /// `.`: hide near-idle disks (%busy < 1) and processes (%CPU < 0.1), the
+    /// same two thresholds nmon applies to its disk and process panels.
+    pub busy_only: bool,
+    /// High-water marks for the current run; `0` clears them.
+    pub peaks: Peaks,
     long: LongAvg,
     interval: Arc<AtomicU64>,
     host: String,
@@ -207,6 +263,10 @@ impl Ui {
             disk_groups_auto: false,
             cpu_wide: false,
             long_avg: false,
+            bw: false,
+            no_box: false,
+            busy_only: false,
+            peaks: Peaks::default(),
             long: LongAvg::default(),
             interval,
             host,
@@ -237,6 +297,7 @@ impl Ui {
         let Some(s) = snap else { return };
         let dt = self.interval.load(Ordering::Relaxed) as f64 / 1000.0;
         self.long.update(dt, s.cpu.total, &s.cpu.per_core);
+        self.peaks.update(s);
         let push = |q: &mut VecDeque<u64>, v: u64| {
             if q.len() == HIST {
                 q.pop_front();
@@ -294,6 +355,9 @@ impl Ui {
         if self.show_help {
             self.draw_help(f);
         }
+        if self.bw {
+            strip_colors(f);
+        }
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
@@ -342,7 +406,7 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 27] = [
+        const KEYS: [(&str, &str); 32] = [
             ("c", "cpu view"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
             ("l", "long-term 1/5/15 minute cpu averages (cpu view)"),
@@ -360,6 +424,11 @@ impl Ui {
             ("1 3 4 5", "sort processes: nice, cpu, memory, i-o (process view)"),
             ("u", "show command lines instead of columns (process view)"),
             ("g", "toggle pixel graphics (kitty protocol)"),
+            ("b", "monochrome: strip colours (calmer on slow links)"),
+            ("B", "toggle panel borders"),
+            (".", "hide idle disks and processes"),
+            ("space", "refresh the screen now"),
+            ("0", "reset the peak values"),
             ("+ / =", "slower sampling (interval x2)"),
             ("-", "faster sampling (interval /2)"),
             ("h / ?", "toggle this help"),
@@ -385,7 +454,7 @@ impl Ui {
 
         // Block::inner is pure, so the scroll bounds and the position-carrying
         // title are known before the block is rendered.
-        let inner = Block::bordered().inner(area);
+        let inner = panel("", self.no_box).inner(area);
         let total = KEYS.len();
         self.help_rows = inner.height as usize;
         let max_scroll = total.saturating_sub(inner.height as usize) as u16;
@@ -400,7 +469,7 @@ impl Ui {
         } else {
             " mtmon help ".to_string()
         };
-        let block = Block::bordered().title(title);
+        let block = panel(title, self.no_box);
         f.render_widget(block, area);
 
         let lines: Vec<Line> = KEYS
@@ -425,7 +494,8 @@ impl Ui {
             Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
 
         let total = snap.as_ref().map(|s| s.cpu.total).unwrap_or(0.0);
-        let block = Block::bordered().title(format!(" cpu {total:.1}% "));
+        let peak = self.peaks.cpu;
+        let block = panel(format!(" cpu {total:.1}%  peak {peak:.1}% "), self.no_box);
         let inner = block.inner(top);
         f.render_widget(block, top);
         let [spark, lbl, cbar, cnum] = Layout::vertical([
@@ -487,7 +557,7 @@ impl Ui {
         } else {
             " cores "
         };
-        let block = Block::bordered().title(title.to_string());
+        let block = panel(title.to_string(), self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let avg_w = if self.long_avg { 12 } else { 0 };
@@ -528,7 +598,7 @@ impl Ui {
     /// nmon's `C` view: every core as a thin vertical bar with several cores
     /// sharing a row, so a 128-core box still fits on one screen.
     fn draw_cpu_wide(&self, f: &mut Frame, area: Rect, per_core: &[f64]) {
-        let block = Block::bordered().title(format!(" cpu wide  {} cores ", per_core.len()));
+        let block = panel(format!(" cpu wide  {} cores ", per_core.len()), self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if per_core.is_empty() {
@@ -592,7 +662,7 @@ impl Ui {
     }
 
     fn draw_mem(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" memory ");
+        let block = panel(" memory ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(s) = snap else {
@@ -688,7 +758,7 @@ impl Ui {
 
     /// nmon `M` view: current vs maximum frequency for every core.
     fn draw_mhz(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" MHz ");
+        let block = panel(" MHz ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(s) = snap else {
@@ -758,23 +828,27 @@ impl Ui {
         ])
         .areas(area);
 
-        let block = Block::bordered().title(" network ");
+        let block = panel(" network ", self.no_box);
         let inner = block.inner(devs);
         f.render_widget(block, devs);
         let mut lines = vec![Line::from(Span::styled(
             format!(
-                "{:<14}{:>13}{:>13}",
-                "iface", "rx", "tx"
+                "{:<14}{:>13}{:>13}{:>14}{:>14}",
+                "iface", "rx", "tx", "rx peak", "tx peak"
             ),
             DIM,
         ))];
         if let Some(s) = snap {
             for d in &s.net {
+                let rxp = self.peaks.net_rx.get(&d.name).copied().unwrap_or(0.0);
+                let txp = self.peaks.net_tx.get(&d.name).copied().unwrap_or(0.0);
                 lines.push(Line::from(format!(
-                    "{:<14}{:>13}{:>13}",
+                    "{:<14}{:>13}{:>13}{:>14}{:>14}",
                     truncate(&d.name, 14),
                     fmt_rate(d.rx_bps),
-                    fmt_rate(d.tx_bps)
+                    fmt_rate(d.tx_bps),
+                    fmt_rate(rxp),
+                    fmt_rate(txp)
                 )));
             }
         }
@@ -789,7 +863,7 @@ impl Ui {
             (rx, &self.hist_net_rx, " rx total "),
             (tx, &self.hist_net_tx, " tx total "),
         ] {
-            let block = Block::bordered().title(title);
+            let block = panel(title, self.no_box);
             let inner = block.inner(area);
             f.render_widget(block, area);
             let data: Vec<u64> = hist.iter().copied().collect();
@@ -798,7 +872,7 @@ impl Ui {
     }
 
     fn draw_tcpudp(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" tcp/udp/sockets ");
+        let block = panel(" tcp/udp/sockets ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(s) = snap else { return };
@@ -834,7 +908,7 @@ impl Ui {
     }
 
     fn draw_net_errors(&self, f: &mut Frame, area: Rect, devs: &[&net::NetDev], more: bool) {
-        let block = Block::bordered().title(" interface errors ");
+        let block = panel(" interface errors ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let mut lines = vec![Line::from(Span::styled(
@@ -879,7 +953,7 @@ impl Ui {
     }
 
     fn draw_nfs(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" NFS operations per second ");
+        let block = panel(" NFS operations per second ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(s) = snap else {
@@ -997,27 +1071,29 @@ impl Ui {
         ])
         .areas(area);
 
-        let block = Block::bordered().title(" disks ");
+        let block = panel(" disks ", self.no_box);
         let inner = block.inner(devs);
         f.render_widget(block, devs);
         let mut lines = vec![Line::from(Span::styled(
             format!(
-                "{:<10}{:>12}{:>12}{:>8}{:>9}{:>6}{:>7}",
-                "device", "read", "write", "xfer/s", "await", "queue", "busy"
+                "{:<10}{:>12}{:>12}{:>8}{:>9}{:>6}{:>7}{:>9}",
+                "device", "read", "write", "xfer/s", "await", "queue", "busy", "busy pk"
             ),
             DIM,
         ))];
         if let Some(s) = snap {
-            for d in &s.disk {
+            for d in s.disk.iter().filter(|d| !self.busy_only || d.busy_pct >= 1.0) {
+                let peak = self.peaks.disk_busy.get(&d.name).copied().unwrap_or(0.0);
                 lines.push(Line::from(format!(
-                    "{:<10}{:>12}{:>12}{:>8.0}{:>8.1}ms{:>6.0}{:>6.1}%",
+                    "{:<10}{:>12}{:>12}{:>8.0}{:>8.1}ms{:>6.0}{:>6.1}%{:>8.1}%",
                     truncate(&d.name, 10),
                     fmt_rate(d.read_bps),
                     fmt_rate(d.write_bps),
                     d.iops,
                     d.await_ms,
                     d.queue,
-                    d.busy_pct
+                    d.busy_pct,
+                    peak
                 )));
             }
         }
@@ -1027,7 +1103,7 @@ impl Ui {
             (rd, &self.hist_disk_r, " read total "),
             (wr, &self.hist_disk_w, " write total "),
         ] {
-            let block = Block::bordered().title(title);
+            let block = panel(title, self.no_box);
             let inner = block.inner(area);
             f.render_widget(block, area);
             let data: Vec<u64> = hist.iter().copied().collect();
@@ -1038,7 +1114,7 @@ impl Ui {
     /// nmon `o` view: one character per disk indexed by %busy, 64 per row —
     /// a bird's-eye map that stays readable with hundreds of disks.
     fn draw_diskmap(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" disk %busy map ");
+        let block = panel(" disk %busy map ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         // nmon's ramp: index = %busy clamped to 0..=99.
@@ -1079,7 +1155,7 @@ impl Ui {
     /// per-group I/O aggregated from member disks, plus a totals line.
     /// Groups come from `-g <file>` or `-g auto` (one per disk).
     fn draw_dgroups(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" disk groups ");
+        let block = panel(" disk groups ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(s) = snap else {
@@ -1172,7 +1248,7 @@ impl Ui {
     /// statfs fails (stale automount, dead NFS) keep "-" instead of bogus
     /// numbers; virtual filesystems are filtered in the collector.
     fn draw_fs(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
-        let block = Block::bordered().title(" filesystems ");
+        let block = panel(" filesystems ", self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(s) = snap else {
@@ -1237,13 +1313,17 @@ impl Ui {
 
     fn draw_proc(&mut self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
         let Some(s) = snap else {
-            let block = Block::bordered().title(" processes ");
+            let block = panel(" processes ", self.no_box);
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(Paragraph::new(" collecting..."), inner);
             return;
         };
         let mut procs = s.procs.clone();
+        if self.busy_only {
+            // nmon hides processes below `ignore_procdisk_threshold` (0.1% CPU).
+            procs.retain(|p| p.cpu_pct >= 0.1);
+        }
         match self.sort_mode {
             ProcSort::Nice => procs.sort_by(|a, b| {
                 a.nice
@@ -1258,7 +1338,7 @@ impl Ui {
 
         // Block::inner is pure, so bounds are known before the titled block
         // is rendered (the title carries the scroll position).
-        let inner = Block::bordered().inner(area);
+        let inner = panel("", self.no_box).inner(area);
         let rows = inner.height.saturating_sub(1) as usize; // header row
         self.proc_rows = rows;
         let max_scroll = procs.len().saturating_sub(rows);
@@ -1273,7 +1353,7 @@ impl Ui {
         } else {
             format!(" processes (by {}) ", self.sort_mode.label())
         };
-        let block = Block::bordered().title(title);
+        let block = panel(title, self.no_box);
         f.render_widget(block, area);
 
         let visible = &procs[self.proc_scroll..];
@@ -1330,7 +1410,7 @@ impl Ui {
         ])
         .areas(area);
 
-        let block = Block::bordered().title(" kernel ");
+        let block = panel(" kernel ", self.no_box);
         let inner = block.inner(stats);
         f.render_widget(block, stats);
         let Some(s) = snap else {
@@ -1359,7 +1439,7 @@ impl Ui {
             (ctxt, &self.hist_ctxt, " context switches "),
             (intr, &self.hist_intr, " interrupts "),
         ] {
-            let block = Block::bordered().title(title);
+            let block = panel(title, self.no_box);
             let inner = block.inner(area);
             f.render_widget(block, area);
             let data: Vec<u64> = hist.iter().copied().collect();
@@ -1560,5 +1640,75 @@ fn fmt_dur(secs: f64) -> String {
         format!("{h}h {m}m")
     } else {
         format!("{m}m")
+    }
+}
+
+/// Panel frame for every section. With `no_box` (nmon `B`) the surrounding
+/// border collapses to a single rule carrying the title — what nmon draws when
+/// its box option is off — and the inner area loses exactly that one row.
+fn panel<T>(title: T, no_box: bool) -> Block<'static>
+where
+    T: Into<Line<'static>>,
+{
+    let block = if no_box {
+        Block::new().borders(Borders::TOP)
+    } else {
+        Block::bordered()
+    };
+    block.title(title)
+}
+
+/// `b` — monochrome. Walk the finished buffer and clear every foreground and
+/// background colour, leaving the bold/dim modifiers alone so the hierarchy
+/// built from them still reads. Stripping here rather than at each of the ~65
+/// styled call sites also keeps 24-bit colour sequences off slow SSH links.
+fn strip_colors(f: &mut Frame) {
+    let buf = f.buffer_mut();
+    let area = *buf.area();
+    strip_cells(buf, area);
+}
+
+fn strip_cells(buf: &mut Buffer, area: Rect) {
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.fg = Color::Reset;
+                cell.bg = Color::Reset;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_cells_clears_colours_but_keeps_attributes() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
+        buf[(0, 0)].fg = Color::Red;
+        buf[(0, 0)].bg = Color::Blue;
+        buf[(0, 0)].modifier = Modifier::BOLD;
+        buf[(3, 1)].fg = Color::Cyan;
+        let area = *buf.area();
+        strip_cells(&mut buf, area);
+        let c = &buf[(0, 0)];
+        assert_eq!(c.fg, Color::Reset);
+        assert_eq!(c.bg, Color::Reset);
+        assert!(c.modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(3, 1)].fg, Color::Reset);
+    }
+
+    /// `B` collapses the frame to a single ruled title row: the content loses
+    /// exactly one row and keeps the full width, the way nmon draws it.
+    #[test]
+    fn panel_no_box_loses_one_row_and_keeps_width() {
+        let area = Rect::new(0, 0, 20, 6);
+        let boxed = panel(" x ", false).inner(area);
+        let flat = panel(" x ", true).inner(area);
+        assert_eq!(boxed.width, area.width - 2);
+        assert_eq!(boxed.height, area.height - 2);
+        assert_eq!(flat.width, area.width);
+        assert_eq!(flat.height, area.height - 1);
     }
 }

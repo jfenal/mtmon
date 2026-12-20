@@ -123,6 +123,13 @@ process view (p or t):
   u       show full command lines instead of columns
   Up/Down, PgUp/PgDn, Home/End: scroll the list
 
+quality of life:
+  b       monochrome: strip colours (calmer on slow links)
+  B       toggle panel borders
+  .       hide idle disks (%busy < 1) and processes (%CPU < 0.1)
+  space   refresh the screen now
+  0       reset the peak values
+
 other:
   --graphics         start with pixel graphics when supported
   + / =  slower sampling (interval x2)
@@ -252,6 +259,9 @@ fn run(
     ui.disk_groups = dgroups.0;
     ui.disk_groups_auto = dgroups.1;
     let mut last_draw = Instant::now();
+    // Set by `space` (and by the visual toggles below) to redraw immediately
+    // instead of waiting for the next sampling interval.
+    let mut force = false;
 
     loop {
         if event::poll(Duration::from_millis(50))?
@@ -357,20 +367,41 @@ fn run(
                             }
                         }
                     }
+                    // visual toggles: repaint now so the change is immediate
+                    KeyCode::Char('b') => {
+                        ui.bw = !ui.bw;
+                        force = true;
+                    }
+                    KeyCode::Char('B') => {
+                        ui.no_box = !ui.no_box;
+                        force = true;
+                    }
+                    KeyCode::Char('.') => {
+                        ui.busy_only = !ui.busy_only;
+                        ui.proc_scroll = 0;
+                        force = true;
+                    }
+                    KeyCode::Char(' ') => force = true,
+                    KeyCode::Char('0') => ui.peaks.reset(),
                     KeyCode::Char('+') | KeyCode::Char('=') => bump_interval(&interval, 2.0),
                     KeyCode::Char('-') => bump_interval(&interval, 0.5),
                     _ => {}
                 }
             }
-        if last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed)) {
+        if force
+            || last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed))
+        {
             let snap = shared.lock().expect("metrics lock").clone();
-            ui.push_history(&snap);
-            let cap_done = if let (Some(cap), Some(s)) = (cap.as_mut(), snap.as_ref()) {
-                cap.write_snapshot(s);
-                cap.done()
-            } else {
-                false
-            };
+            let mut cap_done = false;
+            // A forced repaint only redraws the current sample; it does not
+            // advance the history or the capture, which stay interval-driven.
+            if !force {
+                ui.push_history(&snap);
+                if let (Some(cap), Some(s)) = (cap.as_mut(), snap.as_ref()) {
+                    cap.write_snapshot(s);
+                    cap_done = cap.done();
+                }
+            }
             term.draw(|f| {
                 ui.set_capture(cap.as_ref());
                 ui.draw(f, &snap);
@@ -385,6 +416,7 @@ fn run(
             }
             gfx_drew = drew;
             last_draw = Instant::now();
+            force = false;
             if cap_done {
                 break;
             }
