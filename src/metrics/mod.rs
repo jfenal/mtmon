@@ -182,12 +182,18 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
                     busy_pct: ((cur.busy_ms.saturating_sub(pc.busy_ms)) as f64 / (dt * 1000.0)
                         * 100.0)
                         .clamp(0.0, 100.0),
+                    iops: (cur.reads + cur.writes).saturating_sub(pc.reads + pc.writes) as f64 / dt,
+                    await_ms: disk::await_ms(pc, cur),
+                    queue: cur.inflight as f64,
                 },
                 None => disk::DiskDev {
                     name: name.clone(),
                     read_bps: 0.0,
                     write_bps: 0.0,
                     busy_pct: 0.0,
+                    iops: 0.0,
+                    await_ms: 0.0,
+                    queue: 0.0,
                 },
             }
         })

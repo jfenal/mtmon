@@ -37,6 +37,8 @@ fn main() {
     let mut capture_dir: Option<String> = None;
     let mut headless = false;
     let mut graphics = false;
+    let mut disk_groups: Vec<metrics::disk::DiskGroup> = Vec::new();
+    let mut disk_groups_auto = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -79,6 +81,21 @@ fn main() {
             }
             "--headless" => headless = true,
             "--graphics" => graphics = true,
+            "-g" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("mtmon: -g requires a value: 'auto' or a group file");
+                    std::process::exit(2);
+                });
+                if v == "auto" {
+                    disk_groups_auto = true;
+                } else {
+                    let text = std::fs::read_to_string(&v).unwrap_or_else(|e| {
+                        eprintln!("mtmon: cannot read disk group file '{v}': {e}");
+                        std::process::exit(2);
+                    });
+                    disk_groups = metrics::disk::parse_group_file(&text);
+                }
+            }
             "-h" | "--help" => {
                 print!(
                     "mtmon 0.1.0 - Modern Terminal Monitor
@@ -88,8 +105,13 @@ fn main() {
 views:
   c      cpu          m      memory       M      mhz (per core)
   n      network      N      nfs          d      disks
+  o      disk %busy map (toggle)   G   disk groups (toggle)
   j      filesystems  p / t  processes    k      kernel
   g      pixel graphics (kitty protocol)
+
+disk groups (-g):
+  -g auto              one group per whole disk
+  -g <file>            nmon group file: 'name disk1 disk2 ...' per line
 
 process view (p or t):
   s       cycle sort: nice, cpu, memory, i-o
@@ -129,16 +151,24 @@ capture (nmon-compatible):
         std::process::exit(2);
     }
 
+    let dgroups = (disk_groups, disk_groups_auto);
     let result = if capturing {
         if headless {
             run_headless(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count)
         } else {
-            run(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count, graphics)
+            run(
+                interval_ms,
+                capture_file.as_deref(),
+                capture_dir.as_deref(),
+                count,
+                graphics,
+                dgroups,
+            )
         }
     } else if headless {
         Ok(())
     } else {
-        run(interval_ms, None, None, 0, graphics)
+        run(interval_ms, None, None, 0, graphics, dgroups)
     };
     if let Err(e) = result {
         eprintln!("mtmon: {e}");
@@ -180,6 +210,7 @@ fn run(
     dir: Option<&str>,
     count: u64,
     graphics: bool,
+    dgroups: (Vec<metrics::disk::DiskGroup>, bool),
 ) -> io::Result<()> {
     let mut cap = match count {
         0 => None,
@@ -214,6 +245,8 @@ fn run(
 
     let mut ui = Ui::new(interval.clone());
     ui.graphics = gfx_on;
+    ui.disk_groups = dgroups.0;
+    ui.disk_groups_auto = dgroups.1;
     let mut last_draw = Instant::now();
 
     loop {
@@ -254,6 +287,22 @@ fn run(
                     KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
                     KeyCode::Char('N') => set_view(&mut ui, ui::View::Nfs),
                     KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
+                    KeyCode::Char('o') => {
+                        let v = if ui.view == ui::View::Diskmap {
+                            ui::View::Disk
+                        } else {
+                            ui::View::Diskmap
+                        };
+                        set_view(&mut ui, v);
+                    }
+                    KeyCode::Char('G') => {
+                        let v = if ui.view == ui::View::DiskGroups {
+                            ui::View::Disk
+                        } else {
+                            ui::View::DiskGroups
+                        };
+                        set_view(&mut ui, v);
+                    }
                     KeyCode::Char('j') => set_view(&mut ui, ui::View::Filesystem),
                     KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),
                     KeyCode::Char('k') => set_view(&mut ui, ui::View::Kernel),

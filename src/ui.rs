@@ -14,7 +14,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::metrics::{net, nfs, Snapshot};
+use crate::metrics::{disk, net, nfs, Snapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -24,6 +24,8 @@ pub enum View {
     Net,
     Nfs,
     Disk,
+    Diskmap,
+    DiskGroups,
     Filesystem,
     Proc,
     Kernel,
@@ -38,6 +40,8 @@ impl View {
             View::Net => "NETWORK",
             View::Nfs => "NFS",
             View::Disk => "DISKS",
+            View::Diskmap => "DISK MAP",
+            View::DiskGroups => "DISK GROUPS",
             View::Filesystem => "FILESYSTEMS",
             View::Proc => "PROCESSES",
             View::Kernel => "KERNEL",
@@ -102,6 +106,10 @@ pub struct Ui {
     pub proc_rows: usize,
     /// Visible help rows from the last draw; page size for help scrolling.
     pub help_rows: usize,
+    /// Disk groups from `-g <file>`; empty for `-g auto` (derived at draw).
+    pub disk_groups: Vec<disk::DiskGroup>,
+    /// `-g auto`: derive one group per whole disk from the disk list.
+    pub disk_groups_auto: bool,
     interval: Arc<AtomicU64>,
     host: String,
     cap: Option<(String, u64, u64, bool)>,
@@ -132,6 +140,8 @@ impl Ui {
             graph_rect: Rect::default(),
             proc_rows: 0,
             help_rows: 0,
+            disk_groups: Vec::new(),
+            disk_groups_auto: false,
             interval,
             host,
             cap: None,
@@ -206,6 +216,8 @@ impl Ui {
             View::Net => self.draw_net(f, content, snap),
             View::Nfs => self.draw_nfs(f, content, snap),
             View::Disk => self.draw_disk(f, content, snap),
+            View::Diskmap => self.draw_diskmap(f, content, snap),
+            View::DiskGroups => self.draw_dgroups(f, content, snap),
             View::Filesystem => self.draw_fs(f, content, snap),
             View::Proc => self.draw_proc(f, content, snap),
             View::Kernel => self.draw_kernel(f, content, snap),
@@ -243,7 +255,7 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(
-            " c:cpu  m:mem  M:MHz  n:net  N:nfs  d:disk  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
+            " c:cpu  m:mem  M:MHz  n:net  N:nfs  d:disk  o:map  G:groups  j:fs  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
             DIM,
         )];
         if let Some((path, written, total, failed)) = &self.cap {
@@ -262,13 +274,15 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 23] = [
+        const KEYS: [(&str, &str); 25] = [
             ("c", "cpu view"),
             ("m", "memory view"),
             ("M", "per-core MHz view"),
             ("n", "network view"),
             ("N", "nfs view (client/server operations)"),
             ("d", "disk view"),
+            ("o", "disk %busy map (toggle)"),
+            ("G", "disk groups (needs -g <file> or -g auto)"),
             ("j", "filesystem view"),
             ("p / t", "process view"),
             ("k", "kernel view"),
@@ -802,16 +816,22 @@ impl Ui {
         let inner = block.inner(devs);
         f.render_widget(block, devs);
         let mut lines = vec![Line::from(Span::styled(
-            format!("{:<10}{:>12}{:>12}{:>7}", "device", "read", "write", "busy"),
+            format!(
+                "{:<10}{:>12}{:>12}{:>8}{:>9}{:>6}{:>7}",
+                "device", "read", "write", "xfer/s", "await", "queue", "busy"
+            ),
             DIM,
         ))];
         if let Some(s) = snap {
             for d in &s.disk {
                 lines.push(Line::from(format!(
-                    "{:<10}{:>12}{:>12}{:>6.1}%",
+                    "{:<10}{:>12}{:>12}{:>8.0}{:>8.1}ms{:>6.0}{:>6.1}%",
                     truncate(&d.name, 10),
                     fmt_rate(d.read_bps),
                     fmt_rate(d.write_bps),
+                    d.iops,
+                    d.await_ms,
+                    d.queue,
                     d.busy_pct
                 )));
             }
@@ -828,6 +848,139 @@ impl Ui {
             let data: Vec<u64> = hist.iter().copied().collect();
             f.render_widget(Sparkline::default().data(data), inner);
         }
+    }
+
+    /// nmon `o` view: one character per disk indexed by %busy, 64 per row —
+    /// a bird's-eye map that stays readable with hundreds of disks.
+    fn draw_diskmap(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" disk %busy map ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        // nmon's ramp: index = %busy clamped to 0..=99.
+        const RAMP: &[u8] = b"_____.....----------++++++++++oooooooooo0000000000OOOOOOOOOO8888888888XXXXXXXXXX##########@@@@@@@@@@*";
+        let mut lines = vec![Line::from(Span::styled(
+            " Key: @=90 #=80 X=70 8=60 O=50 0=40 o=30 +=20 -=10 .=5 _=0%",
+            DIM,
+        ))];
+        match snap {
+            Some(s) => {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " Disks={:<5} 0123456789012345678901234567890123456789012345678901234567890123",
+                        s.disk.len()
+                    ),
+                    DIM,
+                )));
+                for row in s.disk.chunks(64) {
+                    let spans: Vec<Span> = row
+                        .iter()
+                        .map(|d| {
+                            let busy = (d.busy_pct as usize).clamp(0, 99);
+                            Span::styled(
+                                (RAMP[busy] as char).to_string(),
+                                Style::new().fg(pct_color(d.busy_pct)),
+                            )
+                        })
+                        .collect();
+                    lines.push(Line::from(spans));
+                }
+            }
+            None => lines.push(Line::from(" collecting...")),
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// nmon `G` view (nmon's `g` is taken here by the graphics toggle):
+    /// per-group I/O aggregated from member disks, plus a totals line.
+    /// Groups come from `-g <file>` or `-g auto` (one per disk).
+    fn draw_dgroups(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+        let block = Block::bordered().title(" disk groups ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let Some(s) = snap else {
+            f.render_widget(Paragraph::new(" collecting..."), inner);
+            return;
+        };
+        let groups: Vec<disk::DiskGroup> = if !self.disk_groups.is_empty() {
+            self.disk_groups.clone()
+        } else if self.disk_groups_auto {
+            disk::auto_groups(&s.disk.iter().map(|d| d.name.clone()).collect::<Vec<String>>())
+        } else {
+            vec![]
+        };
+        if groups.is_empty() {
+            f.render_widget(
+                Paragraph::new(
+                    " no disk groups configured:\nstart mtmon with -g <file> or -g auto, then press G",
+                ),
+                inner,
+            );
+            return;
+        }
+        let mut lines = vec![Line::from(Span::styled(
+            format!(
+                "{:<12}{:>5}{:>8}{:>10}{:>10}{:>9}{:>8}{:>9}",
+                "group", "disks", "avg busy", "read KB/s", "write KB/s", "MB/s", "xfers/s", "blk KB"
+            ),
+            DIM,
+        ))];
+        let mut tot_disks = 0usize;
+        let mut tot_busy = 0.0;
+        let mut tot_r = 0.0;
+        let mut tot_w = 0.0;
+        let mut tot_x = 0.0;
+        for g in &groups {
+            let members: Vec<&disk::DiskDev> = g
+                .disks
+                .iter()
+                .filter_map(|n| s.disk.iter().find(|d| d.name == *n))
+                .collect();
+            // nmon divides by the declared member count, so absent disks
+            // read as zero busy rather than inflating the average.
+            // nz(): an empty f64 sum is -0.0 on current rustc, which would
+            // print as "-0.0" for groups with no present members.
+            let declared = g.disks.len().max(1);
+            let busy = nz(members.iter().map(|d| d.busy_pct).sum::<f64>() / declared as f64);
+            let r = nz(members.iter().map(|d| d.read_bps).sum::<f64>() / 1024.0);
+            let w = nz(members.iter().map(|d| d.write_bps).sum::<f64>() / 1024.0);
+            let x = nz(members.iter().map(|d| d.iops).sum::<f64>());
+            let blk = if x > 0.0 && r + w > 0.0 { (r + w) / x } else { 0.0 };
+            lines.push(Line::from(format!(
+                "{:<12}{:>5}{:>7.1}%{:>10.1}{:>10.1}{:>9.2}{:>8.1}{:>9.1}",
+                truncate(&g.name, 12),
+                members.len(),
+                busy,
+                r,
+                w,
+                (r + w) / 1024.0,
+                x,
+                blk
+            )));
+            tot_disks += members.len();
+            tot_busy += busy;
+            tot_r += r;
+            tot_w += w;
+            tot_x += x;
+        }
+        // nmon's totals: mean of the per-group average busy.
+        let avg = if groups.is_empty() {
+            0.0
+        } else {
+            tot_busy / groups.len() as f64
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "GROUPS={} TOTALS disks={} avg busy {:.1}%  read {:.1}  write {:.1} KB/s  xfers {:.1}/s",
+                groups.len(),
+                tot_disks,
+                avg,
+                tot_r,
+                tot_w,
+                tot_x
+            ),
+            DIM,
+        )));
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     /// nmon `j` view: mounted filesystems with df-style usage. Mounts whose
@@ -1044,6 +1197,15 @@ fn pct_color(p: f64) -> Color {
         Color::Yellow
     } else {
         Color::Red
+    }
+}
+
+/// Normalize negative zero so it never prints as "-0.0".
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
     }
 }
 
