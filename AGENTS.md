@@ -82,7 +82,7 @@ mismatched metadata format that breaks `cargo clippy` with E0514:
 
 ```sh
 export PATH="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
-cargo build && cargo test && cargo clippy --workspace -- -D warnings
+cargo build --workspace && cargo test --workspace && cargo clippy --workspace -- -D warnings
 ```
 
 Gotchas:
