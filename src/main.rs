@@ -70,8 +70,7 @@ fn main() {
                         .unwrap_or_else(|| {
                             eprintln!("mtmon: -m requires a directory");
                             std::process::exit(2);
-                        })
-                        .into(),
+                        }),
                 );
             }
             "--headless" => headless = true,
@@ -187,8 +186,8 @@ fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> i
     let mut last_draw = Instant::now();
 
     loop {
-        if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()? {
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     break;
                 }
@@ -228,7 +227,6 @@ fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> i
                     _ => {}
                 }
             }
-        }
         if last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed)) {
             let snap = shared.lock().expect("metrics lock").clone();
             ui.push_history(&snap);

@@ -102,11 +102,12 @@ impl Ui {
             q.push_back(v);
         };
         push(&mut self.hist_cpu, (s.cpu.total * 100.0) as u64);
-        let mem_pct = if s.mem.total_kb > 0 {
-            s.mem.used_kb * 100 / s.mem.total_kb
-        } else {
-            0
-        };
+        let mem_pct = s
+            .mem
+            .used_kb
+            .checked_mul(100)
+            .and_then(|v| v.checked_div(s.mem.total_kb))
+            .unwrap_or(0);
         push(&mut self.hist_mem, mem_pct);
         push(
             &mut self.hist_net_rx,
@@ -450,7 +451,7 @@ impl Ui {
         };
         let mut procs = s.procs.clone();
         if self.sort_by_mem {
-            procs.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb));
+            procs.sort_by_key(|a| std::cmp::Reverse(a.rss_kb));
         }
         let cmd_w = inner.width.saturating_sub(48) as usize;
         let mut lines = vec![Line::from(Span::styled(

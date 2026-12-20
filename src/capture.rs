@@ -95,12 +95,11 @@ impl Capture {
             s.disk.iter().map(|d| d.read_bps).sum::<f64>(),
             s.disk.iter().map(|d| d.write_bps).sum::<f64>(),
         );
-        if let Err(e) = self.file.write_all(row.as_bytes()).and_then(|_| self.file.flush()) {
-            if !self.err {
+        if let Err(e) = self.file.write_all(row.as_bytes()).and_then(|_| self.file.flush())
+            && !self.err {
                 self.err = true;
                 eprintln!("mtmon: capture write failed: {e}");
             }
-        }
         self.written += 1;
     }
 }
