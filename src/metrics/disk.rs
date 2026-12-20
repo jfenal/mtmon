@@ -86,7 +86,10 @@ fn is_whole_disk(name: &str) -> bool {
     {
         return false;
     }
-    if let Some(rest) = name.strip_prefix("nvme").or_else(|| name.strip_prefix("mmcblk")) {
+    if let Some(rest) = name
+        .strip_prefix("nvme")
+        .or_else(|| name.strip_prefix("mmcblk"))
+    {
         return !rest.contains('p');
     }
     for prefix in ["sd", "vd", "xvd", "hd"] {

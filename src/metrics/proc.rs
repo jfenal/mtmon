@@ -65,11 +65,7 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
         .ok()
         .map(|c| {
             let c = c.replace('\0', " ").trim().to_string();
-            if c.is_empty() {
-                name.clone()
-            } else {
-                c
-            }
+            if c.is_empty() { name.clone() } else { c }
         })
         .unwrap_or_else(|| name.clone());
     Some(ProcRaw {

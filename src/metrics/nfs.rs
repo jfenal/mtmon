@@ -4,24 +4,8 @@
 
 /// NFS v2 operation names (nmon's nfs_v2_names).
 pub const V2_NAMES: [&str; 18] = [
-    "null",
-    "getattr",
-    "setattr",
-    "root",
-    "lookup",
-    "readlink",
-    "read",
-    "wrcache",
-    "write",
-    "create",
-    "remove",
-    "rename",
-    "link",
-    "symlink",
-    "mkdir",
-    "rmdir",
-    "readdir",
-    "fsstat",
+    "null", "getattr", "setattr", "root", "lookup", "readlink", "read", "wrcache", "write",
+    "create", "remove", "rename", "link", "symlink", "mkdir", "rmdir", "readdir", "fsstat",
 ];
 
 /// NFS v3 operation names (nmon's nfs_v3_names).

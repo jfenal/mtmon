@@ -3,23 +3,22 @@ mod metrics;
 mod ui;
 
 use std::{
-    io,
-    panic,
+    io, panic,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use ratatui::{
+    Terminal,
     crossterm::{
         event::{self, Event, KeyCode, KeyModifiers},
         execute,
-        terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
     layout::Rect,
-    Terminal,
 };
 use ratatui_graphics::Graphics;
 use ui::Ui;
@@ -71,13 +70,10 @@ fn main() {
                 }
             }
             "-m" => {
-                capture_dir = Some(
-                    args.next()
-                        .unwrap_or_else(|| {
-                            eprintln!("mtmon: -m requires a directory");
-                            std::process::exit(2);
-                        }),
-                );
+                capture_dir = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("mtmon: -m requires a directory");
+                    std::process::exit(2);
+                }));
             }
             "--headless" => headless = true,
             "--graphics" => graphics = true,
@@ -156,7 +152,11 @@ capture (nmon-compatible):
     interval_ms = interval_ms.clamp(200, 10_000);
 
     let capturing = capture_count > 0 || capture_file.is_some() || capture_dir.is_some();
-    let count = if capture_count == 0 { 288 } else { capture_count };
+    let count = if capture_count == 0 {
+        288
+    } else {
+        capture_count
+    };
     if headless && !capturing {
         eprintln!("mtmon: --headless requires -c");
         std::process::exit(2);
@@ -165,7 +165,12 @@ capture (nmon-compatible):
     let dgroups = (disk_groups, disk_groups_auto);
     let result = if capturing {
         if headless {
-            run_headless(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count)
+            run_headless(
+                interval_ms,
+                capture_file.as_deref(),
+                capture_dir.as_deref(),
+                count,
+            )
         } else {
             run(
                 interval_ms,
@@ -198,12 +203,10 @@ fn run_headless(
 
     let shared: Arc<Mutex<Option<metrics::Snapshot>>> = Arc::new(Mutex::new(None));
     let interval = Arc::new(AtomicU64::new(interval_ms));
-    std::thread::Builder::new()
-        .name("sampler".into())
-        .spawn({
-            let (shared, interval) = (shared.clone(), interval.clone());
-            move || metrics::sampler_loop(interval, shared)
-        })?;
+    std::thread::Builder::new().name("sampler".into()).spawn({
+        let (shared, interval) = (shared.clone(), interval.clone());
+        move || metrics::sampler_loop(interval, shared)
+    })?;
 
     while !cap.done() {
         std::thread::sleep(Duration::from_millis(interval_ms));
@@ -247,12 +250,10 @@ fn run(
     let shared: Arc<Mutex<Option<metrics::Snapshot>>> = Arc::new(Mutex::new(None));
     let interval = Arc::new(AtomicU64::new(interval_ms));
 
-    std::thread::Builder::new()
-        .name("sampler".into())
-        .spawn({
-            let (shared, interval) = (shared.clone(), interval.clone());
-            move || metrics::sampler_loop(interval, shared)
-        })?;
+    std::thread::Builder::new().name("sampler".into()).spawn({
+        let (shared, interval) = (shared.clone(), interval.clone());
+        move || metrics::sampler_loop(interval, shared)
+    })?;
 
     let mut ui = Ui::new(interval.clone());
     ui.graphics = gfx_on;
@@ -265,132 +266,131 @@ fn run(
 
     loop {
         if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()? {
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    break;
-                }
-                if ui.show_help {
-                    match key.code {
-                        KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Char('q') => {
-                            ui.show_help = false;
-                        }
-                        KeyCode::Esc => ui.show_help = false,
-                        KeyCode::Down => ui.help_scroll = ui.help_scroll.saturating_add(1),
-                        KeyCode::Up => ui.help_scroll = ui.help_scroll.saturating_sub(1),
-                        KeyCode::PageDown => {
-                            ui.help_scroll = ui.help_scroll.saturating_add(ui.help_rows.max(1) as u16)
-                        }
-                        KeyCode::PageUp => {
-                            ui.help_scroll = ui.help_scroll.saturating_sub(ui.help_rows.max(1) as u16)
-                        }
-                        KeyCode::Home => ui.help_scroll = 0,
-                        KeyCode::End => ui.help_scroll = u16::MAX,
-                        _ => {}
-                    }
-                    continue;
-                }
+            && let Event::Key(key) = event::read()?
+        {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                break;
+            }
+            if ui.show_help {
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('h') | KeyCode::Char('?') => {
-                        ui.show_help = true;
-                        ui.help_scroll = 0;
+                    KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Char('q') => {
+                        ui.show_help = false;
                     }
-                    KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
-                    KeyCode::Char('C') => ui.cpu_wide = !ui.cpu_wide,
-                    KeyCode::Char('l') => ui.long_avg = !ui.long_avg,
-                    KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
-                    KeyCode::Char('M') => set_view(&mut ui, ui::View::Mhz),
-                    KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
-                    KeyCode::Char('N') => set_view(&mut ui, ui::View::Nfs),
-                    KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
-                    KeyCode::Char('o') => {
-                        let v = if ui.view == ui::View::Diskmap {
-                            ui::View::Disk
-                        } else {
-                            ui::View::Diskmap
-                        };
-                        set_view(&mut ui, v);
+                    KeyCode::Esc => ui.show_help = false,
+                    KeyCode::Down => ui.help_scroll = ui.help_scroll.saturating_add(1),
+                    KeyCode::Up => ui.help_scroll = ui.help_scroll.saturating_sub(1),
+                    KeyCode::PageDown => {
+                        ui.help_scroll = ui.help_scroll.saturating_add(ui.help_rows.max(1) as u16)
                     }
-                    KeyCode::Char('G') => {
-                        let v = if ui.view == ui::View::DiskGroups {
-                            ui::View::Disk
-                        } else {
-                            ui::View::DiskGroups
-                        };
-                        set_view(&mut ui, v);
+                    KeyCode::PageUp => {
+                        ui.help_scroll = ui.help_scroll.saturating_sub(ui.help_rows.max(1) as u16)
                     }
-                    KeyCode::Char('j') => set_view(&mut ui, ui::View::Filesystem),
-                    KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),
-                    KeyCode::Char('k') => set_view(&mut ui, ui::View::Kernel),
-                    // digits are panel-local actions, never view switches;
-                    // in the process view they are nmon's sort keys
-                    KeyCode::Char('1') if ui.view == ui::View::Proc => {
-                        set_sort(&mut ui, ui::ProcSort::Nice)
-                    }
-                    KeyCode::Char('3') if ui.view == ui::View::Proc => {
-                        set_sort(&mut ui, ui::ProcSort::Cpu)
-                    }
-                    KeyCode::Char('4') if ui.view == ui::View::Proc => {
-                        set_sort(&mut ui, ui::ProcSort::Mem)
-                    }
-                    KeyCode::Char('5') if ui.view == ui::View::Proc => {
-                        set_sort(&mut ui, ui::ProcSort::Io)
-                    }
-                    KeyCode::Char('s') => {
-                        let next = ui.sort_mode.next();
-                        set_sort(&mut ui, next);
-                    }
-                    KeyCode::Char('u') if ui.view == ui::View::Proc => {
-                        ui.args_mode = !ui.args_mode;
-                        ui.proc_scroll = 0;
-                    }
-                    KeyCode::Up if ui.view == ui::View::Proc => {
-                        ui.proc_scroll = ui.proc_scroll.saturating_sub(1)
-                    }
-                    KeyCode::Down if ui.view == ui::View::Proc => {
-                        ui.proc_scroll = ui.proc_scroll.saturating_add(1)
-                    }
-                    KeyCode::PageUp if ui.view == ui::View::Proc => {
-                        ui.proc_scroll = ui.proc_scroll.saturating_sub(ui.proc_rows.max(1))
-                    }
-                    KeyCode::PageDown if ui.view == ui::View::Proc => {
-                        ui.proc_scroll = ui.proc_scroll.saturating_add(ui.proc_rows.max(1))
-                    }
-                    KeyCode::Home if ui.view == ui::View::Proc => ui.proc_scroll = 0,
-                    KeyCode::End if ui.view == ui::View::Proc => ui.proc_scroll = usize::MAX,
-                    KeyCode::Char('g') => {
-                        if gfx.is_some() {
-                            gfx_on = !gfx_on;
-                            ui.graphics = gfx_on;
-                            if !gfx_on && let Some(g) = gfx.as_mut() {
-                                let _ = g.clear();
-                            }
-                        }
-                    }
-                    // visual toggles: repaint now so the change is immediate
-                    KeyCode::Char('b') => {
-                        ui.bw = !ui.bw;
-                        force = true;
-                    }
-                    KeyCode::Char('B') => {
-                        ui.no_box = !ui.no_box;
-                        force = true;
-                    }
-                    KeyCode::Char('.') => {
-                        ui.busy_only = !ui.busy_only;
-                        ui.proc_scroll = 0;
-                        force = true;
-                    }
-                    KeyCode::Char(' ') => force = true,
-                    KeyCode::Char('0') => ui.peaks.reset(),
-                    KeyCode::Char('+') | KeyCode::Char('=') => bump_interval(&interval, 2.0),
-                    KeyCode::Char('-') => bump_interval(&interval, 0.5),
+                    KeyCode::Home => ui.help_scroll = 0,
+                    KeyCode::End => ui.help_scroll = u16::MAX,
                     _ => {}
                 }
+                continue;
             }
-        if force
-            || last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed))
-        {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Char('h') | KeyCode::Char('?') => {
+                    ui.show_help = true;
+                    ui.help_scroll = 0;
+                }
+                KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
+                KeyCode::Char('C') => ui.cpu_wide = !ui.cpu_wide,
+                KeyCode::Char('l') => ui.long_avg = !ui.long_avg,
+                KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
+                KeyCode::Char('M') => set_view(&mut ui, ui::View::Mhz),
+                KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
+                KeyCode::Char('N') => set_view(&mut ui, ui::View::Nfs),
+                KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
+                KeyCode::Char('o') => {
+                    let v = if ui.view == ui::View::Diskmap {
+                        ui::View::Disk
+                    } else {
+                        ui::View::Diskmap
+                    };
+                    set_view(&mut ui, v);
+                }
+                KeyCode::Char('G') => {
+                    let v = if ui.view == ui::View::DiskGroups {
+                        ui::View::Disk
+                    } else {
+                        ui::View::DiskGroups
+                    };
+                    set_view(&mut ui, v);
+                }
+                KeyCode::Char('j') => set_view(&mut ui, ui::View::Filesystem),
+                KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),
+                KeyCode::Char('k') => set_view(&mut ui, ui::View::Kernel),
+                // digits are panel-local actions, never view switches;
+                // in the process view they are nmon's sort keys
+                KeyCode::Char('1') if ui.view == ui::View::Proc => {
+                    set_sort(&mut ui, ui::ProcSort::Nice)
+                }
+                KeyCode::Char('3') if ui.view == ui::View::Proc => {
+                    set_sort(&mut ui, ui::ProcSort::Cpu)
+                }
+                KeyCode::Char('4') if ui.view == ui::View::Proc => {
+                    set_sort(&mut ui, ui::ProcSort::Mem)
+                }
+                KeyCode::Char('5') if ui.view == ui::View::Proc => {
+                    set_sort(&mut ui, ui::ProcSort::Io)
+                }
+                KeyCode::Char('s') => {
+                    let next = ui.sort_mode.next();
+                    set_sort(&mut ui, next);
+                }
+                KeyCode::Char('u') if ui.view == ui::View::Proc => {
+                    ui.args_mode = !ui.args_mode;
+                    ui.proc_scroll = 0;
+                }
+                KeyCode::Up if ui.view == ui::View::Proc => {
+                    ui.proc_scroll = ui.proc_scroll.saturating_sub(1)
+                }
+                KeyCode::Down if ui.view == ui::View::Proc => {
+                    ui.proc_scroll = ui.proc_scroll.saturating_add(1)
+                }
+                KeyCode::PageUp if ui.view == ui::View::Proc => {
+                    ui.proc_scroll = ui.proc_scroll.saturating_sub(ui.proc_rows.max(1))
+                }
+                KeyCode::PageDown if ui.view == ui::View::Proc => {
+                    ui.proc_scroll = ui.proc_scroll.saturating_add(ui.proc_rows.max(1))
+                }
+                KeyCode::Home if ui.view == ui::View::Proc => ui.proc_scroll = 0,
+                KeyCode::End if ui.view == ui::View::Proc => ui.proc_scroll = usize::MAX,
+                KeyCode::Char('g') => {
+                    if gfx.is_some() {
+                        gfx_on = !gfx_on;
+                        ui.graphics = gfx_on;
+                        if !gfx_on && let Some(g) = gfx.as_mut() {
+                            let _ = g.clear();
+                        }
+                    }
+                }
+                // visual toggles: repaint now so the change is immediate
+                KeyCode::Char('b') => {
+                    ui.bw = !ui.bw;
+                    force = true;
+                }
+                KeyCode::Char('B') => {
+                    ui.no_box = !ui.no_box;
+                    force = true;
+                }
+                KeyCode::Char('.') => {
+                    ui.busy_only = !ui.busy_only;
+                    ui.proc_scroll = 0;
+                    force = true;
+                }
+                KeyCode::Char(' ') => force = true,
+                KeyCode::Char('0') => ui.peaks.reset(),
+                KeyCode::Char('+') | KeyCode::Char('=') => bump_interval(&interval, 2.0),
+                KeyCode::Char('-') => bump_interval(&interval, 0.5),
+                _ => {}
+            }
+        }
+        if force || last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed)) {
             let snap = shared.lock().expect("metrics lock").clone();
             let mut cap_done = false;
             // A forced repaint only redraws the current sample; it does not
@@ -408,7 +408,11 @@ fn run(
             })?;
             let drew = gfx_on && ui.view == ui::View::Cpu;
             let rect = ui.graph_rect;
-            if drew && let Some(g) = gfx.as_mut() && rect.width > 0 && rect.height > 0 {
+            if drew
+                && let Some(g) = gfx.as_mut()
+                && rect.width > 0
+                && rect.height > 0
+            {
                 let pixels = cpu_graph_pixels(&ui.cpu_history(), rect);
                 let _ = g.draw(&pixels, rect.width, rect.height, rect);
             } else if gfx_drew && let Some(g) = gfx.as_mut() {
@@ -430,7 +434,10 @@ fn run(
 
 fn bump_interval(interval: &AtomicU64, factor: f64) {
     let cur = interval.load(Ordering::Relaxed) as f64;
-    interval.store(((cur * factor) as u64).clamp(200, 10_000), Ordering::Relaxed);
+    interval.store(
+        ((cur * factor) as u64).clamp(200, 10_000),
+        Ordering::Relaxed,
+    );
 }
 
 fn set_view(ui: &mut Ui, view: ui::View) {

@@ -31,10 +31,7 @@ impl FsInfo {
         if self.inodes_total == 0 {
             None
         } else {
-            Some(
-                (self.inodes_total - self.inodes_free) as f64 * 100.0
-                    / self.inodes_total as f64,
-            )
+            Some((self.inodes_total - self.inodes_free) as f64 * 100.0 / self.inodes_total as f64)
         }
     }
 }

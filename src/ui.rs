@@ -1,21 +1,21 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use ratatui::{
+    Frame,
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Sparkline},
-    Frame,
 };
 
-use crate::metrics::{cpu, disk, net, nfs, Snapshot};
+use crate::metrics::{Snapshot, cpu, disk, net, nfs};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -289,8 +289,7 @@ impl Ui {
     }
 
     pub fn set_capture(&mut self, cap: Option<&crate::capture::Capture>) {
-        self.cap = cap
-            .map(|c| (c.path().to_string(), c.written(), c.total(), c.failed()));
+        self.cap = cap.map(|c| (c.path().to_string(), c.written(), c.total(), c.failed()));
     }
 
     pub fn push_history(&mut self, snap: &Option<Snapshot>) {
@@ -334,9 +333,12 @@ impl Ui {
     }
 
     pub fn draw(&mut self, f: &mut Frame, snap: &Option<Snapshot>) {
-        let [header, content, footer] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
-                .areas(f.area());
+        let [header, content, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
         self.draw_header(f, header, snap);
         match self.view {
             View::Cpu => self.draw_cpu(f, content, snap),
@@ -421,7 +423,10 @@ impl Ui {
             ("p / t", "process view"),
             ("k", "kernel view"),
             ("s", "cycle process sort: nice, cpu, memory, i-o"),
-            ("1 3 4 5", "sort processes: nice, cpu, memory, i-o (process view)"),
+            (
+                "1 3 4 5",
+                "sort processes: nice, cpu, memory, i-o (process view)",
+            ),
             ("u", "show command lines instead of columns (process view)"),
             ("g", "toggle pixel graphics (kitty protocol)"),
             ("b", "monochrome: strip colours (calmer on slow links)"),
@@ -446,8 +451,12 @@ impl Ui {
         let h = KEYS.len() as u16 + 2;
         let w = key_w as u16 + desc_w + 6;
         let area = Rect {
-            x: f.area().x.saturating_add(f.area().width.saturating_sub(w) / 2),
-            y: f.area().y.saturating_add(f.area().height.saturating_sub(h) / 2),
+            x: f.area()
+                .x
+                .saturating_add(f.area().width.saturating_sub(w) / 2),
+            y: f.area()
+                .y
+                .saturating_add(f.area().height.saturating_sub(h) / 2),
             width: w.min(f.area().width),
             height: h.min(f.area().height),
         };
@@ -518,10 +527,7 @@ impl Ui {
             ),
         ];
         if self.long_avg {
-            total_line.push(Span::styled(
-                format!("  {}   ", self.long.fmt_total()),
-                DIM,
-            ));
+            total_line.push(Span::styled(format!("  {}   ", self.long.fmt_total()), DIM));
         }
         let load = snap
             .as_ref()
@@ -569,17 +575,11 @@ impl Ui {
                 let mut spans = vec![
                     Span::styled(format!("cpu{i:<3} "), DIM),
                     Span::styled(bar(*p, bar_w), Style::new().fg(pct_color(*p))),
-                    Span::styled(
-                        format!(" {:>5.1}%", p),
-                        Style::new().fg(pct_color(*p)),
-                    ),
+                    Span::styled(format!(" {:>5.1}%", p), Style::new().fg(pct_color(*p))),
                 ];
                 if self.long_avg {
                     let a = self.long.per_core.get(i).map(|a| a[0]).unwrap_or(0.0);
-                    spans.push(Span::styled(
-                        format!("  avg {:>5.1}%", nz(a)),
-                        DIM,
-                    ));
+                    spans.push(Span::styled(format!("  avg {:>5.1}%", nz(a)), DIM));
                 }
                 Line::from(spans)
             })
@@ -651,7 +651,12 @@ impl Ui {
                         .iter()
                         .enumerate()
                         .map(|(i, _)| {
-                            let a = self.long.per_core.get(base + i).map(|a| a[0]).unwrap_or(0.0);
+                            let a = self
+                                .long
+                                .per_core
+                                .get(base + i)
+                                .map(|a| a[0])
+                                .unwrap_or(0.0);
                             Span::styled(format!("{:^5}", format!("{:.0}", nz(a))), DIM)
                         })
                         .collect::<Vec<_>>(),
@@ -682,17 +687,11 @@ impl Ui {
             0.0
         };
         let bar_w = inner.width.saturating_sub(26) as usize;
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("used  ", LABEL),
-                Span::styled(bar(used_pct, bar_w), Style::new().fg(pct_color(used_pct))),
-                Span::raw(format!(
-                    "  {} / {}",
-                    fmt_kb(m.used_kb),
-                    fmt_kb(m.total_kb)
-                )),
-            ]),
-        ];
+        let mut lines = vec![Line::from(vec![
+            Span::styled("used  ", LABEL),
+            Span::styled(bar(used_pct, bar_w), Style::new().fg(pct_color(used_pct))),
+            Span::raw(format!("  {} / {}", fmt_kb(m.used_kb), fmt_kb(m.total_kb))),
+        ])];
         if m.swap_total_kb > 0 {
             lines.push(Line::from(vec![
                 Span::styled("swap  ", LABEL),
@@ -914,7 +913,16 @@ impl Ui {
         let mut lines = vec![Line::from(Span::styled(
             format!(
                 "{:<10}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}",
-                "iface", "iErr", "iDrop", "iFifo", "iFrame", "oErr", "oDrop", "oFifo", "oCarr", "oColl"
+                "iface",
+                "iErr",
+                "iDrop",
+                "iFifo",
+                "iFrame",
+                "oErr",
+                "oDrop",
+                "oFifo",
+                "oCarr",
+                "oColl"
             ),
             DIM,
         ))];
@@ -1047,16 +1055,10 @@ impl Ui {
         if n.v4c_active || n.v4s_active {
             let mut v4 = String::from("NFSv4:");
             if n.v4c_active {
-                v4.push_str(&format!(
-                    " client {:.1}/s ({} ops)",
-                    n.v4c_rate, n.v4c_ops
-                ));
+                v4.push_str(&format!(" client {:.1}/s ({} ops)", n.v4c_rate, n.v4c_ops));
             }
             if n.v4s_active {
-                v4.push_str(&format!(
-                    " server {:.1}/s ({} ops)",
-                    n.v4s_rate, n.v4s_ops
-                ));
+                v4.push_str(&format!(" server {:.1}/s ({} ops)", n.v4s_rate, n.v4s_ops));
             }
             lines.push(Line::from(v4));
         }
@@ -1082,7 +1084,11 @@ impl Ui {
             DIM,
         ))];
         if let Some(s) = snap {
-            for d in s.disk.iter().filter(|d| !self.busy_only || d.busy_pct >= 1.0) {
+            for d in s
+                .disk
+                .iter()
+                .filter(|d| !self.busy_only || d.busy_pct >= 1.0)
+            {
                 let peak = self.peaks.disk_busy.get(&d.name).copied().unwrap_or(0.0);
                 lines.push(Line::from(format!(
                     "{:<10}{:>12}{:>12}{:>8.0}{:>8.1}ms{:>6.0}{:>6.1}%{:>8.1}%",
@@ -1165,7 +1171,12 @@ impl Ui {
         let groups: Vec<disk::DiskGroup> = if !self.disk_groups.is_empty() {
             self.disk_groups.clone()
         } else if self.disk_groups_auto {
-            disk::auto_groups(&s.disk.iter().map(|d| d.name.clone()).collect::<Vec<String>>())
+            disk::auto_groups(
+                &s.disk
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect::<Vec<String>>(),
+            )
         } else {
             vec![]
         };
@@ -1181,7 +1192,14 @@ impl Ui {
         let mut lines = vec![Line::from(Span::styled(
             format!(
                 "{:<12}{:>5}{:>8}{:>10}{:>10}{:>9}{:>8}{:>9}",
-                "group", "disks", "avg busy", "read KB/s", "write KB/s", "MB/s", "xfers/s", "blk KB"
+                "group",
+                "disks",
+                "avg busy",
+                "read KB/s",
+                "write KB/s",
+                "MB/s",
+                "xfers/s",
+                "blk KB"
             ),
             DIM,
         ))];
@@ -1205,7 +1223,11 @@ impl Ui {
             let r = nz(members.iter().map(|d| d.read_bps).sum::<f64>() / 1024.0);
             let w = nz(members.iter().map(|d| d.write_bps).sum::<f64>() / 1024.0);
             let x = nz(members.iter().map(|d| d.iops).sum::<f64>());
-            let blk = if x > 0.0 && r + w > 0.0 { (r + w) / x } else { 0.0 };
+            let blk = if x > 0.0 && r + w > 0.0 {
+                (r + w) / x
+            } else {
+                0.0
+            };
             lines.push(Line::from(format!(
                 "{:<12}{:>5}{:>7.1}%{:>10.1}{:>10.1}{:>9.2}{:>8.1}{:>9.1}",
                 truncate(&g.name, 12),
@@ -1426,7 +1448,10 @@ impl Ui {
             kv("Interrupts", &format!("{:.0} /s", k.intr_per_sec)),
             kv("Forks", &format!("{:.1} /s", k.forks_per_sec)),
             Line::from(""),
-            kv("Load avg", &format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2])),
+            kv(
+                "Load avg",
+                &format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]),
+            ),
             kv("Uptime", &fmt_dur(s.uptime_secs)),
             Line::from(""),
             kv("Page in", &fmt_rate((k.pgpgin_per_sec as f64) * 4096.0)),
@@ -1467,11 +1492,7 @@ fn pct_color(p: f64) -> Color {
 
 /// Normalize negative zero so it never prints as "-0.0".
 fn nz(v: f64) -> f64 {
-    if v == 0.0 {
-        0.0
-    } else {
-        v
-    }
+    if v == 0.0 { 0.0 } else { v }
 }
 
 fn bar(pct: f64, width: usize) -> String {

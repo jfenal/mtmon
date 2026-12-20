@@ -57,8 +57,6 @@ pub struct Parts {
     pub idle: f64,
 }
 
-
-
 pub fn read() -> Vec<Counters> {
     let Ok(text) = std::fs::read_to_string("/proc/stat") else {
         return vec![];
@@ -171,14 +169,7 @@ mod tests {
         //         + 3 sirq + 2 steal = 600
         let cur = c([50, 10, 20, 500, 10, 5, 3, 2]);
         let p = parts(&prev, &cur);
-        let sum: f64 = p.user
-            + p.nice
-            + p.system
-            + p.irq
-            + p.softirq
-            + p.iowait
-            + p.steal
-            + p.idle;
+        let sum: f64 = p.user + p.nice + p.system + p.irq + p.softirq + p.iowait + p.steal + p.idle;
         assert!((sum - 100.0).abs() < 1e-9, "sum was {sum}");
         assert!((p.user - 50.0 / 6.0).abs() < 1e-9);
         assert!((p.steal - 2.0 / 6.0).abs() < 1e-9);

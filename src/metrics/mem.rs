@@ -146,11 +146,7 @@ pub fn vmstat_rate(
 /// Base page size in kB, for converting vmstat page counters.
 pub fn page_kb() -> u64 {
     let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if sz > 0 {
-        (sz as u64) / 1024
-    } else {
-        4
-    }
+    if sz > 0 { (sz as u64) / 1024 } else { 4 }
 }
 
 /// Per-core frequencies from sysfs cpufreq, falling back to /proc/cpuinfo.
@@ -207,7 +203,10 @@ pub fn parse_cpuinfo_mhz(text: &str) -> Vec<CoreFreq> {
                 out.push(CoreFreq { mhz, max_mhz: 0 });
             }
         } else if let Some(v) = line.strip_prefix("cpu MHz")
-            && let Some(mhz) = v.split(':').nth(1).and_then(|s| s.trim().parse::<f64>().ok())
+            && let Some(mhz) = v
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.trim().parse::<f64>().ok())
         {
             cur = Some(mhz as u64);
         }

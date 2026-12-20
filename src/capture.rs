@@ -6,7 +6,9 @@ use std::{
 
 use crate::metrics::Snapshot;
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 pub struct Capture {
     file: BufWriter<File>,
@@ -19,14 +21,21 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn new(path: Option<&str>, dir: Option<&str>, interval_secs: u64, count: u64) -> io::Result<Capture> {
+    pub fn new(
+        path: Option<&str>,
+        dir: Option<&str>,
+        interval_secs: u64,
+        count: u64,
+    ) -> io::Result<Capture> {
         let host = hostname();
         let (epoch, hhmm) = nmon_stamp();
         let boot_epoch = epoch.saturating_sub(read_uptime() as u64);
         let path = match path {
             Some(p) => p.to_string(),
             None => {
-                let dir = dir.map(|d| d.trim_end_matches('/').to_string()).unwrap_or_default();
+                let dir = dir
+                    .map(|d| d.trim_end_matches('/').to_string())
+                    .unwrap_or_default();
                 let name = format!("{hhmm}.nmon");
                 if dir.is_empty() {
                     name
@@ -42,7 +51,10 @@ impl Capture {
         writeln!(file, "AAA,runname,{host}")?;
         writeln!(file, "AAA,interval,{}", interval_secs as f64)?;
         writeln!(file, "AAA,snapshots,{count}")?;
-        writeln!(file, "schema,date,time,host,uptime_s,load_1,load_5,load_15,cpu_pct,mem_total_kb,mem_used_kb,mem_avail_kb,swap_used_kb,rx_bytes_s,tx_bytes_s,disk_read_bytes_s,disk_write_bytes_s")?;
+        writeln!(
+            file,
+            "schema,date,time,host,uptime_s,load_1,load_5,load_15,cpu_pct,mem_total_kb,mem_used_kb,mem_avail_kb,swap_used_kb,rx_bytes_s,tx_bytes_s,disk_read_bytes_s,disk_write_bytes_s"
+        )?;
         Ok(Capture {
             file,
             path,
@@ -95,11 +107,15 @@ impl Capture {
             s.disk.iter().map(|d| d.read_bps).sum::<f64>(),
             s.disk.iter().map(|d| d.write_bps).sum::<f64>(),
         );
-        if let Err(e) = self.file.write_all(row.as_bytes()).and_then(|_| self.file.flush())
-            && !self.err {
-                self.err = true;
-                eprintln!("mtmon: capture write failed: {e}");
-            }
+        if let Err(e) = self
+            .file
+            .write_all(row.as_bytes())
+            .and_then(|_| self.file.flush())
+            && !self.err
+        {
+            self.err = true;
+            eprintln!("mtmon: capture write failed: {e}");
+        }
         self.written += 1;
     }
 }
@@ -126,7 +142,11 @@ fn nmon_stamp() -> (u64, String) {
     let (y, mo, d) = civil_from_days((epoch / 86_400) as i64);
     (
         epoch,
-        format!("{host}_{y:04}{mo:02}{d:02}_{:02}{:02}", (epoch % 86_400) / 3600, (epoch % 3600) / 60),
+        format!(
+            "{host}_{y:04}{mo:02}{d:02}_{:02}{:02}",
+            (epoch % 86_400) / 3600,
+            (epoch % 3600) / 60
+        ),
     )
 }
 

@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -156,7 +156,9 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         .net
         .iter()
         .map(|(name, cur)| {
-            let prev_c = prev.and_then(|p| p.net.iter().find(|(n, _)| n == name)).map(|(_, c)| c);
+            let prev_c = prev
+                .and_then(|p| p.net.iter().find(|(n, _)| n == name))
+                .map(|(_, c)| c);
             match prev_c {
                 Some(pc) => net::NetDev {
                     name: name.clone(),
@@ -178,7 +180,9 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
         .disk
         .iter()
         .map(|(name, cur)| {
-            let prev_c = prev.and_then(|p| p.disk.iter().find(|(n, _)| n == name)).map(|(_, c)| c);
+            let prev_c = prev
+                .and_then(|p| p.disk.iter().find(|(n, _)| n == name))
+                .map(|(_, c)| c);
             match prev_c {
                 Some(pc) => disk::DiskDev {
                     name: name.clone(),
@@ -233,9 +237,7 @@ fn build(prev: Option<&Prev>, raw: &Raw, hz: u64) -> Snapshot {
     // prev.at is None on the very first sample: skip rate derivation so
     // cumulative counters are not reported as one-second rates.
     let vmstat = match prev {
-        Some(p) if p.at.is_some() => {
-            mem::vmstat_rate(&p.vmstat, &raw.vmstat, dt, mem::page_kb())
-        }
+        Some(p) if p.at.is_some() => mem::vmstat_rate(&p.vmstat, &raw.vmstat, dt, mem::page_kb()),
         _ => mem::VmstatSample::default(),
     };
     let tcpudp = match prev {
@@ -284,7 +286,11 @@ fn read_loadavg() -> [f64; 3] {
         .ok()
         .and_then(|s| {
             let mut f = s.split_whitespace();
-            Some([f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?])
+            Some([
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+            ])
         })
         .unwrap_or([0.0; 3])
 }
