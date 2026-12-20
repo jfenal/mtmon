@@ -1,6 +1,4 @@
-mod capture;
-mod metrics;
-mod ui;
+use mtmon::{capture, metrics, ui};
 
 use std::{
     io, panic,

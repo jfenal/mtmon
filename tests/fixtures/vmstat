@@ -1,0 +1,14 @@
+nr_free_pages 300000
+nr_zone_inactive_anon 100000
+pgpgin 500000
+pgpgout 700000
+pgfault 9000000
+pswpin 1200
+pswpout 3400
+pgalloc_normal 4000000
+pgscan_kswapd 20000
+pgscan_direct 500
+pgsteal_kswapd 15000
+pgsteal_direct 300
+pgactivate 800000
+pgdeactivate 100000

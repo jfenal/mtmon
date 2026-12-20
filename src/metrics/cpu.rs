@@ -61,6 +61,13 @@ pub fn read() -> Vec<Counters> {
     let Ok(text) = std::fs::read_to_string("/proc/stat") else {
         return vec![];
     };
+    parse(&text)
+}
+
+/// Parse the `cpu` lines of `/proc/stat`: index 0 is the aggregate, the rest
+/// are per-core. Non-cpu lines and short lines are skipped, so a partial or
+/// hand-trimmed file still yields what it can.
+pub fn parse(text: &str) -> Vec<Counters> {
     text.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();

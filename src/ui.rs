@@ -107,15 +107,18 @@ impl LongAvg {
     /// after a core-count change) seeds the averages instead of easing them
     /// up from zero, which would take a quarter of an hour.
     fn update(&mut self, dt: f64, total: f64, cores: &[f64]) {
+        // The first snapshot after startup has no previous counters to diff
+        // against, so everything reads zero. Ignore it rather than seeding
+        // the averages at zero, which would pin them there for a quarter of
+        // an hour. This has to be tested before the resize below: per_core
+        // starts empty, so the very first sample always looks like a resize.
+        let degenerate = total <= 0.0 && cores.iter().all(|c| *c <= 0.0);
+        if !self.primed && degenerate {
+            return;
+        }
         let resized = self.per_core.len() != cores.len();
         if resized {
             self.per_core = vec![[0.0; 3]; cores.len()];
-        }
-        if !self.primed && !resized && total <= 0.0 && cores.iter().all(|c| *c <= 0.0) {
-            // The first snapshot after startup has no previous counters to
-            // diff against, so everything reads zero. Ignore it rather than
-            // seeding the averages at zero.
-            return;
         }
         let seed = !self.primed || resized;
         self.primed = true;
@@ -1731,5 +1734,46 @@ mod tests {
         assert_eq!(boxed.height, area.height - 2);
         assert_eq!(flat.width, area.width);
         assert_eq!(flat.height, area.height - 1);
+    }
+
+    /// A core going online or offline changes the length of the per-core
+    /// sample between frames. The averages must resize rather than panic or
+    /// silently pair the wrong core with the wrong slot.
+    #[test]
+    fn long_avg_resizes_when_the_core_count_changes() {
+        let mut avg = LongAvg::default();
+        avg.update(1.0, 50.0, &[10.0, 20.0, 30.0]);
+        assert_eq!(avg.per_core.len(), 3);
+        assert_eq!(avg.total, [50.0; 3]);
+
+        // A core drops out: the slot count follows the new sample and the
+        // surviving slots are re-seeded from the new sample rather than eased
+        // up from zero. Each slot holds its own core's value, not the total.
+        avg.update(1.0, 40.0, &[10.0, 20.0]);
+        assert_eq!(avg.per_core.len(), 2);
+        assert_eq!(avg.per_core[0], [10.0; 3]);
+        assert_eq!(avg.per_core[1], [20.0; 3]);
+        assert_eq!(avg.total, [40.0; 3]);
+
+        // Growing again behaves the same way.
+        avg.update(1.0, 100.0, &[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(avg.per_core.len(), 4);
+        assert_eq!(avg.per_core[3], [40.0; 3]);
+    }
+
+    /// The first snapshot after startup has no previous counters, so every
+    /// reading is zero. Seeding the averages from it would pin them near
+    /// zero for a quarter of an hour.
+    #[test]
+    fn long_avg_ignores_the_degenerate_first_sample() {
+        let mut avg = LongAvg::default();
+        avg.update(1.0, 0.0, &[0.0, 0.0]);
+        assert!(avg.per_core.is_empty());
+        assert_eq!(avg.total, [0.0; 3]);
+
+        // A real sample now seeds instead of easing up.
+        avg.update(1.0, 25.0, &[25.0, 25.0]);
+        assert_eq!(avg.per_core.len(), 2);
+        assert_eq!(avg.per_core[0], [25.0; 3]);
     }
 }

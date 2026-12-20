@@ -24,7 +24,13 @@ pub struct ProcInfo {
 }
 
 pub fn read() -> Vec<(u32, ProcRaw)> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
+    read_at("/proc")
+}
+
+/// Walk `root` for numeric pid directories. Split out from `read()` so the
+/// collector can be exercised against a checked-in fixture tree in `tests/`.
+pub fn read_at(root: &str) -> Vec<(u32, ProcRaw)> {
+    let Ok(dir) = std::fs::read_dir(root) else {
         return vec![];
     };
     let mut out = Vec::new();
@@ -32,14 +38,16 @@ pub fn read() -> Vec<(u32, ProcRaw)> {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let Some(raw) = read_proc(pid) else { continue };
+        let Some(raw) = read_proc(root, pid) else {
+            continue;
+        };
         out.push((pid, raw));
     }
     out
 }
 
-fn read_proc(pid: u32) -> Option<ProcRaw> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn read_proc(root: &str, pid: u32) -> Option<ProcRaw> {
+    let stat = std::fs::read_to_string(format!("{root}/{pid}/stat")).ok()?;
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let name = stat[open + 1..close].to_string();
@@ -53,7 +61,7 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
     let ticks = utime + stime;
     let priority: u32 = f.get(15).and_then(|v| v.parse().ok()).unwrap_or(0);
     let nice: i64 = f.get(16).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let rss_kb = std::fs::read_to_string(format!("/proc/{pid}/status"))
+    let rss_kb = std::fs::read_to_string(format!("{root}/{pid}/status"))
         .ok()
         .and_then(|s| {
             s.lines()
@@ -61,7 +69,7 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
                 .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
         })
         .unwrap_or(0);
-    let cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+    let cmd = std::fs::read_to_string(format!("{root}/{pid}/cmdline"))
         .ok()
         .map(|c| {
             let c = c.replace('\0', " ").trim().to_string();
@@ -75,7 +83,7 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
         nice,
         rss_kb,
         ticks,
-        io_bytes: read_io(pid),
+        io_bytes: read_io(root, pid),
         cmd,
     })
 }
@@ -83,8 +91,8 @@ fn read_proc(pid: u32) -> Option<ProcRaw> {
 /// Sum of the process's real disk I/O (block-layer bytes from
 /// `/proc/PID/io`). Zero when unreadable — other users' processes require
 /// root, the same limitation as nmon's I/O sort.
-fn read_io(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/io"))
+fn read_io(root: &str, pid: u32) -> u64 {
+    std::fs::read_to_string(format!("{root}/{pid}/io"))
         .ok()
         .map(|s| parse_io(&s))
         .unwrap_or(0)
