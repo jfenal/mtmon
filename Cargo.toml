@@ -16,16 +16,5 @@ members = ["ratatui-graphics"]
 [profile.release]
 strip = true
 
-[package.metadata.deb]
-maintainer = "Jérôme Fenal <jfenal@redhat.com>"
-section = "utils"
-# glibc (libc.so.6, libm.so.6, ld-linux) + Rust unwinder (libgcc_s.so.1).
-# On a Debian build host, dpkg-shlibdeps computes these automatically;
-# listing them explicitly keeps the control file correct everywhere.
-depends = ["libc6", "libgcc-s1"]
-extended-description = """\
-mtmon (Modern Terminal Monitor) is a practical, modern text-mode system
-monitor inspired by nmon: CPU, memory, network, NFS, disk, filesystem,
-process and kernel panels, CSV capture compatible with nmon, and optional
-pixel graphics on terminals that support the kitty protocol.
-"""
+# No cargo-deb metadata: Debian packaging is left to distro packagers.
+# RPMs are built by COPR from mtmon.spec.
