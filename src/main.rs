@@ -1,3 +1,4 @@
+mod capture;
 mod metrics;
 mod ui;
 
@@ -28,6 +29,10 @@ fn main() {
     }));
 
     let mut interval_ms: u64 = 1000;
+    let mut capture_file: Option<String> = None;
+    let mut capture_count: u64 = 0;
+    let mut capture_dir: Option<String> = None;
+    let mut headless = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -38,6 +43,38 @@ fn main() {
                 });
                 interval_ms = (v.parse::<f64>().unwrap_or(1.0) * 1000.0) as u64;
             }
+            "-s" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("mtmon: -s requires a value in seconds");
+                    std::process::exit(2);
+                });
+                interval_ms = (v.parse::<f64>().unwrap_or(1.0) * 1000.0) as u64;
+            }
+            "-c" => {
+                let next = args.next();
+                match next {
+                    None => capture_count = 288,
+                    Some(v) => {
+                        if v.chars().all(|c| c.is_ascii_digit()) && !v.is_empty() {
+                            capture_count = v.parse().unwrap_or(288);
+                        } else {
+                            capture_file = Some(v);
+                            capture_count = 288;
+                        }
+                    }
+                }
+            }
+            "-m" => {
+                capture_dir = Some(
+                    args.next()
+                        .unwrap_or_else(|| {
+                            eprintln!("mtmon: -m requires a directory");
+                            std::process::exit(2);
+                        })
+                        .into(),
+                );
+            }
+            "--headless" => headless = true,
             "-h" | "--help" => {
                 print!(
                     "mtmon 0.1.0 - a practical, modern tty monitor
@@ -53,6 +90,14 @@ other:
   + / =  slower sampling (interval x2)
   -      faster sampling (interval /2)
   q      quit
+
+capture (nmon-compatible):
+  -c [file|count]       record CSV; -c <file> names the output file,
+                        -c <count> sets snapshot count, -c alone uses both
+                        defaults (default count 288)
+  -s <secs>             capture interval in seconds (nmon semantics)
+  -m <dir>              output directory for auto-named capture files
+  --headless            run capture without the live UI
 "
                 );
                 return;
@@ -65,13 +110,64 @@ other:
     }
     interval_ms = interval_ms.clamp(200, 10_000);
 
-    if let Err(e) = run(interval_ms) {
+    let capturing = capture_count > 0 || capture_file.is_some() || capture_dir.is_some();
+    let count = if capture_count == 0 { 288 } else { capture_count };
+    if headless && !capturing {
+        eprintln!("mtmon: --headless requires -c");
+        std::process::exit(2);
+    }
+
+    let result = if capturing {
+        if headless {
+            run_headless(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count)
+        } else {
+            run(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count)
+        }
+    } else if headless {
+        Ok(())
+    } else {
+        run(interval_ms, None, None, 0)
+    };
+    if let Err(e) = result {
         eprintln!("mtmon: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(interval_ms: u64) -> io::Result<()> {
+fn run_headless(
+    interval_ms: u64,
+    file: Option<&str>,
+    dir: Option<&str>,
+    count: u64,
+) -> io::Result<()> {
+    let mut cap = capture::Capture::new(file, dir, interval_ms / 1000, count)?;
+    eprintln!("mtmon: capturing to {} ({} snapshots)", cap.path(), count);
+
+    let shared: Arc<Mutex<Option<metrics::Snapshot>>> = Arc::new(Mutex::new(None));
+    let interval = Arc::new(AtomicU64::new(interval_ms));
+    std::thread::Builder::new()
+        .name("sampler".into())
+        .spawn({
+            let (shared, interval) = (shared.clone(), interval.clone());
+            move || metrics::sampler_loop(interval, shared)
+        })?;
+
+    while !cap.done() {
+        std::thread::sleep(Duration::from_millis(interval_ms));
+        if let Some(snap) = shared.lock().expect("metrics lock").clone() {
+            cap.write_snapshot(&snap);
+        }
+    }
+    eprintln!("mtmon: capture complete: {}", cap.path());
+    Ok(())
+}
+
+fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> io::Result<()> {
+    let mut cap = match count {
+        0 => None,
+        _ => Some(capture::Capture::new(file, dir, interval_ms / 1000, count)?),
+    };
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -136,8 +232,20 @@ fn run(interval_ms: u64) -> io::Result<()> {
         if last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed)) {
             let snap = shared.lock().expect("metrics lock").clone();
             ui.push_history(&snap);
-            term.draw(|f| ui.draw(f, &snap))?;
+            let cap_done = if let (Some(cap), Some(s)) = (cap.as_mut(), snap.as_ref()) {
+                cap.write_snapshot(s);
+                cap.done()
+            } else {
+                false
+            };
+            term.draw(|f| {
+                ui.set_capture(cap.as_ref());
+                ui.draw(f, &snap);
+            })?;
             last_draw = Instant::now();
+            if cap_done {
+                break;
+            }
         }
     }
 
