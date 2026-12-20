@@ -98,6 +98,8 @@ pub struct Ui {
     pub graph_rect: Rect,
     /// Visible process rows from the last draw; page size for scrolling.
     pub proc_rows: usize,
+    /// Visible help rows from the last draw; page size for help scrolling.
+    pub help_rows: usize,
     interval: Arc<AtomicU64>,
     host: String,
     cap: Option<(String, u64, u64, bool)>,
@@ -127,6 +129,7 @@ impl Ui {
             graphics: false,
             graph_rect: Rect::default(),
             proc_rows: 0,
+            help_rows: 0,
             interval,
             host,
             cap: None,
@@ -292,12 +295,26 @@ impl Ui {
             height: h.min(f.area().height),
         };
 
-        let block = Block::bordered().title(" mtmon help ");
-        let inner = block.inner(area);
+        // Block::inner is pure, so the scroll bounds and the position-carrying
+        // title are known before the block is rendered.
+        let inner = Block::bordered().inner(area);
+        let total = KEYS.len();
+        self.help_rows = inner.height as usize;
+        let max_scroll = total.saturating_sub(inner.height as usize) as u16;
+        self.help_scroll = self.help_scroll.min(max_scroll);
+        let title = if max_scroll > 0 {
+            format!(
+                " mtmon help  {}-{}/{} ",
+                self.help_scroll as usize + 1,
+                (self.help_scroll as usize + inner.height as usize).min(total),
+                total
+            )
+        } else {
+            " mtmon help ".to_string()
+        };
+        let block = Block::bordered().title(title);
         f.render_widget(block, area);
 
-        let max_scroll = KEYS.len().saturating_sub(1) as u16;
-        self.help_scroll = self.help_scroll.min(max_scroll);
         let lines: Vec<Line> = KEYS
             .iter()
             .skip(self.help_scroll as usize)

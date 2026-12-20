@@ -229,6 +229,14 @@ fn run(
                         KeyCode::Esc => ui.show_help = false,
                         KeyCode::Down => ui.help_scroll = ui.help_scroll.saturating_add(1),
                         KeyCode::Up => ui.help_scroll = ui.help_scroll.saturating_sub(1),
+                        KeyCode::PageDown => {
+                            ui.help_scroll = ui.help_scroll.saturating_add(ui.help_rows.max(1) as u16)
+                        }
+                        KeyCode::PageUp => {
+                            ui.help_scroll = ui.help_scroll.saturating_sub(ui.help_rows.max(1) as u16)
+                        }
+                        KeyCode::Home => ui.help_scroll = 0,
+                        KeyCode::End => ui.help_scroll = u16::MAX,
                         _ => {}
                     }
                     continue;
