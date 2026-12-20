@@ -49,6 +49,11 @@ pub struct Ui {
     pub sort_by_mem: bool,
     pub show_help: bool,
     pub help_scroll: u16,
+    /// Pixel graphics mode: suppresses the text sparkline so the pixel
+    /// graph rendered underneath shows through.
+    pub graphics: bool,
+    /// Cell region of the CPU history graph, for pixel overlay placement.
+    pub graph_rect: Rect,
     interval: Arc<AtomicU64>,
     host: String,
     cap: Option<(String, u64, u64, bool)>,
@@ -73,6 +78,8 @@ impl Ui {
             sort_by_mem: false,
             show_help: false,
             help_scroll: 0,
+            graphics: false,
+            graph_rect: Rect::default(),
             interval,
             host,
             cap: None,
@@ -86,6 +93,11 @@ impl Ui {
             hist_intr: VecDeque::new(),
             hist_fork: VecDeque::new(),
         }
+    }
+
+    /// CPU history samples (percent, newest last) for the pixel graph.
+    pub fn cpu_history(&self) -> Vec<u64> {
+        self.hist_cpu.iter().copied().collect()
     }
 
     pub fn set_capture(&mut self, cap: Option<&crate::capture::Capture>) {
@@ -176,7 +188,7 @@ impl Ui {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(
-            " c:cpu  m:mem  n:net  d:disk  p:procs  k:kernel  s:sort  +/-:interval  h:help  q:quit ",
+            " c:cpu  m:mem  n:net  d:disk  p:procs  k:kernel  s:sort  g:gfx  +/-:interval  h:help  q:quit ",
             DIM,
         )];
         if let Some((path, written, total, failed)) = &self.cap {
@@ -195,7 +207,7 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 15] = [
+        const KEYS: [(&str, &str); 16] = [
             ("c / 1", "cpu view"),
             ("m / 2", "memory view"),
             ("n / 3", "network view"),
@@ -203,6 +215,7 @@ impl Ui {
             ("p / t / 5", "process view"),
             ("k / 6", "kernel view"),
             ("s", "toggle sort by memory / cpu"),
+            ("g", "toggle pixel graphics (kitty protocol)"),
             ("+ / =", "slower sampling (interval x2)"),
             ("-", "faster sampling (interval /2)"),
             ("h / ?", "toggle this help"),
@@ -244,7 +257,7 @@ impl Ui {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn draw_cpu(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+    fn draw_cpu(&mut self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
         let [top, cores] =
             Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
 
@@ -254,8 +267,11 @@ impl Ui {
         f.render_widget(block, top);
         let [spark, lbl] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-        let data: Vec<u64> = self.hist_cpu.iter().copied().collect();
-        f.render_widget(Sparkline::default().data(data), spark);
+        self.graph_rect = spark;
+        if !self.graphics {
+            let data: Vec<u64> = self.hist_cpu.iter().copied().collect();
+            f.render_widget(Sparkline::default().data(data), spark);
+        }
         let load = snap
             .as_ref()
             .map(|s| format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]))
@@ -289,7 +305,7 @@ impl Ui {
                 ])
             })
             .collect();
-        if lines.len() > inner.height as usize {
+        if inner.height > 0 && lines.len() > inner.height as usize {
             let extra = lines.len() - inner.height as usize;
             lines.truncate(inner.height as usize - 1);
             lines.push(Line::from(Span::styled(

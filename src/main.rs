@@ -18,14 +18,17 @@ use ratatui::{
         execute,
         terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     },
+    layout::Rect,
     Terminal,
 };
+use ratatui_graphics::Graphics;
 use ui::Ui;
 
 fn main() {
-    panic::set_hook(Box::new(|_| {
+    panic::set_hook(Box::new(|info| {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        eprintln!("mtmon: {info}");
     }));
 
     let mut interval_ms: u64 = 1000;
@@ -33,6 +36,7 @@ fn main() {
     let mut capture_count: u64 = 0;
     let mut capture_dir: Option<String> = None;
     let mut headless = false;
+    let mut graphics = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -74,6 +78,7 @@ fn main() {
                 );
             }
             "--headless" => headless = true,
+            "--graphics" => graphics = true,
             "-h" | "--help" => {
                 print!(
                     "mtmon 0.1.0 - Modern Terminal Monitor
@@ -84,8 +89,10 @@ views:
   c / 1  cpu        m / 2  memory     n / 3  network
   d / 4  disks      p / 5  processes  k / 6  kernel
   s      sort processes by memory instead of cpu
+  g      toggle pixel graphics (kitty protocol terminals)
 
 other:
+  --graphics         start with pixel graphics when supported
   + / =  slower sampling (interval x2)
   -      faster sampling (interval /2)
   q      quit
@@ -120,12 +127,12 @@ capture (nmon-compatible):
         if headless {
             run_headless(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count)
         } else {
-            run(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count)
+            run(interval_ms, capture_file.as_deref(), capture_dir.as_deref(), count, graphics)
         }
     } else if headless {
         Ok(())
     } else {
-        run(interval_ms, None, None, 0)
+        run(interval_ms, None, None, 0, graphics)
     };
     if let Err(e) = result {
         eprintln!("mtmon: {e}");
@@ -161,13 +168,30 @@ fn run_headless(
     Ok(())
 }
 
-fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> io::Result<()> {
+fn run(
+    interval_ms: u64,
+    file: Option<&str>,
+    dir: Option<&str>,
+    count: u64,
+    graphics: bool,
+) -> io::Result<()> {
     let mut cap = match count {
         0 => None,
         _ => Some(capture::Capture::new(file, dir, interval_ms / 1000, count)?),
     };
 
     enable_raw_mode()?;
+    // Probe before the event loop starts: detection reads stdin directly.
+    let support = Graphics::detect();
+    if graphics && !support.inline {
+        eprintln!(
+            "mtmon: terminal does not support the kitty graphics protocol; using text rendering"
+        );
+    }
+    let mut gfx = Graphics::new(support);
+    let mut gfx_on = gfx.is_some() && graphics;
+    let mut gfx_drew = false;
+
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let mut term = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
@@ -183,6 +207,7 @@ fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> i
         })?;
 
     let mut ui = Ui::new(interval.clone());
+    ui.graphics = gfx_on;
     let mut last_draw = Instant::now();
 
     loop {
@@ -222,6 +247,15 @@ fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> i
                     KeyCode::Char('5') => ui.view = ui::View::Proc,
                     KeyCode::Char('6') => ui.view = ui::View::Kernel,
                     KeyCode::Char('s') => ui.sort_by_mem = !ui.sort_by_mem,
+                    KeyCode::Char('g') => {
+                        if gfx.is_some() {
+                            gfx_on = !gfx_on;
+                            ui.graphics = gfx_on;
+                            if !gfx_on && let Some(g) = gfx.as_mut() {
+                                let _ = g.clear();
+                            }
+                        }
+                    }
                     KeyCode::Char('+') | KeyCode::Char('=') => bump_interval(&interval, 2.0),
                     KeyCode::Char('-') => bump_interval(&interval, 0.5),
                     _ => {}
@@ -240,6 +274,15 @@ fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> i
                 ui.set_capture(cap.as_ref());
                 ui.draw(f, &snap);
             })?;
+            let drew = gfx_on && ui.view == ui::View::Cpu;
+            let rect = ui.graph_rect;
+            if drew && let Some(g) = gfx.as_mut() && rect.width > 0 && rect.height > 0 {
+                let pixels = cpu_graph_pixels(&ui.cpu_history(), rect);
+                let _ = g.draw(&pixels, rect.width, rect.height, rect);
+            } else if gfx_drew && let Some(g) = gfx.as_mut() {
+                let _ = g.clear();
+            }
+            gfx_drew = drew;
             last_draw = Instant::now();
             if cap_done {
                 break;
@@ -255,4 +298,50 @@ fn run(interval_ms: u64, file: Option<&str>, dir: Option<&str>, count: u64) -> i
 fn bump_interval(interval: &AtomicU64, factor: f64) {
     let cur = interval.load(Ordering::Relaxed) as f64;
     interval.store(((cur * factor) as u64).clamp(200, 10_000), Ordering::Relaxed);
+}
+
+/// Renders CPU history as an RGBA bar graph, one pixel column per cell
+/// column of `at`, one pixel row per cell row. Empty space is transparent
+/// so the terminal background shows through.
+fn cpu_graph_pixels(hist: &[u64], at: Rect) -> Vec<u8> {
+    let (w, h) = (at.width as usize, at.height as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    if hist.is_empty() || w == 0 || h == 0 {
+        return buf;
+    }
+    for x in 0..w {
+        let pct = hist[(x * hist.len()) / w].min(100) as u32;
+        let filled = (pct * h as u32).div_ceil(100);
+        let (r, g, b) = heat(pct as f64 / 100.0);
+        for row in 0..h {
+            let y = h - 1 - row; // row 0 is the bottom
+            let off = (y * w + x) * 4;
+            buf[off] = r;
+            buf[off + 1] = g;
+            buf[off + 2] = b;
+            buf[off + 3] = u8::from(row < filled as usize);
+        }
+    }
+    buf
+}
+
+/// Utilization color ramp: dark slate -> green -> yellow -> red.
+fn heat(t: f64) -> (u8, u8, u8) {
+    const STOPS: [(f64, (u8, u8, u8)); 4] = [
+        (0.0, (45, 50, 70)),
+        (0.5, (60, 180, 90)),
+        (0.8, (225, 200, 65)),
+        (1.0, (235, 75, 55)),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let k = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * k) as u8;
+            return (mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2));
+        }
+    }
+    STOPS[3].1
 }
