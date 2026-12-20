@@ -47,6 +47,7 @@ pub struct Ui {
     pub sort_by_mem: bool,
     interval: Arc<AtomicU64>,
     host: String,
+    cap: Option<(String, u64, u64, bool)>,
     hist_cpu: VecDeque<u64>,
     hist_mem: VecDeque<u64>,
     hist_net_rx: VecDeque<u64>,
@@ -65,6 +66,7 @@ impl Ui {
             sort_by_mem: false,
             interval,
             host,
+            cap: None,
             hist_cpu: VecDeque::new(),
             hist_mem: VecDeque::new(),
             hist_net_rx: VecDeque::new(),
@@ -72,6 +74,11 @@ impl Ui {
             hist_disk_r: VecDeque::new(),
             hist_disk_w: VecDeque::new(),
         }
+    }
+
+    pub fn set_capture(&mut self, cap: Option<&crate::capture::Capture>) {
+        self.cap = cap
+            .map(|c| (c.path().to_string(), c.written(), c.total(), c.failed()));
     }
 
     pub fn push_history(&mut self, snap: &Option<Snapshot>) {
@@ -148,11 +155,23 @@ impl Ui {
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
-        let line = Line::from(Span::styled(
+        let mut spans = vec![Span::styled(
             " c:cpu  m:mem  n:net  d:disk  p:procs  s:sort  +/-:interval  q:quit ",
             DIM,
-        ));
-        f.render_widget(Paragraph::new(line), area);
+        )];
+        if let Some((path, written, total, failed)) = &self.cap {
+            let style = if *failed {
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Red)
+            };
+            spans.push(Span::styled(" ", DIM));
+            spans.push(Span::styled(
+                format!("● REC {path} {written}/{total}"),
+                style,
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn draw_cpu(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
