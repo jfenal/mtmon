@@ -7,11 +7,15 @@ license = "MIT"
 
 # Lint policy: warnings are errors, mirroring the CI `cargo clippy -D warnings`
 # gate so a plain `cargo build`/`cargo test` also fails on new warnings.
-# Package-level (not workspace) so the ratatui-graphics submodule stays
-# standalone and inherits nothing.
-[lints.rust]
-warnings = "deny"
-unused = "deny"
+# Declared at workspace level so the root package and any member that opts in
+# share one policy. The ratatui-graphics submodule inherits nothing unless it
+# adds `[lints] workspace = true`, so it stays standalone in its own repo.
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
 
 [dependencies]
 libc = "0.2"

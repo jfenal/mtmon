@@ -1,0 +1,20 @@
+# Pre-commit hooks (gourmand IF001): Clippy for Rust, Ruff for the Python
+# harnesses. Both must run at pre-commit AND pre-merge-commit so a hook cannot
+# be bypassed by merging. Install with: pre-commit install --install-hooks
+repos:
+  - repo: local
+    hooks:
+      - id: clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        files: \.rs$
+        pass_filenames: false
+        stages: [pre-commit, pre-merge-commit]
+
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --fix
+        language: system
+        files: \.py$
+        stages: [pre-commit, pre-merge-commit]

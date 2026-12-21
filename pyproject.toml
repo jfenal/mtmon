@@ -1,0 +1,25 @@
+# Ruff configuration for the dev-only Python harnesses (tests/pty/, scripts/).
+# mtmon itself is Rust; this exists so the Python tooling has a lint baseline
+# (gourmand IF001). PLR = pylint refactor rules, C90 = McCabe complexity.
+[tool.ruff.lint]
+select = ["PLR", "C90"]
+
+# PLR2004 (magic-value comparison) is pure noise here: the PTY harnesses and
+# shot.py compare literal exit codes, byte counts, and screen coordinates
+# everywhere, and hoisting every one of them into a named constant would make
+# the assertions harder to read, not easier.
+ignore = ["PLR2004"]
+
+[tool.ruff.lint.pylint]
+# All Python in this repo is development tooling, not shipped code. The VT
+# escape-sequence parser in shot.py and the linear PTY test flows are
+# intentionally branchy/long; the thresholds below accommodate that instead of
+# refactoring throwaway scripts. They are deliberately loose, not tuned to
+# production standards.
+max-branches = 30
+max-statements = 90
+max-args = 8
+
+[tool.ruff.lint.mccabe]
+# See note above: McCabe complexity for the dev tooling only.
+max-complexity = 25

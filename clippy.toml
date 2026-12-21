@@ -1,0 +1,11 @@
+# Clippy configuration (gourmand IF001).
+#
+# cognitive-complexity-threshold must stay <= 50: gourmand treats anything in
+# 50..=100 as a warning and > 100 as gaming. The lint itself is allow-by-default,
+# so this only takes effect where the lint is explicitly enabled.
+#
+# too-many-arguments-threshold is intentionally left at clippy's default (7):
+# tightening it to 6 flags run(), the CLI entry point, which legitimately takes
+# one argument per flag. gourmand does not validate this threshold.
+cognitive-complexity-threshold = 35
+type-complexity-threshold = 250
