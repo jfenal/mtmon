@@ -1516,13 +1516,19 @@ impl Ui {
         let bar_w = inner.width.saturating_sub(FLANK_W) as usize;
         let mut lines = vec![Line::from(vec![
             Span::styled("used  ", LABEL),
-            Span::styled(pct_bar(used_pct, bar_w), Style::new().fg(pct_color(used_pct))),
+            Span::styled(
+                pct_bar(used_pct, bar_w),
+                Style::new().fg(pct_color(used_pct)),
+            ),
             Span::raw(format!("  {} / {}", fmt_kb(m.used_kb), fmt_kb(m.total_kb))),
         ])];
         if m.swap_total_kb > 0 {
             lines.push(Line::from(vec![
                 Span::styled("swap  ", LABEL),
-                Span::styled(pct_bar(swap_pct, bar_w), Style::new().fg(pct_color(swap_pct))),
+                Span::styled(
+                    pct_bar(swap_pct, bar_w),
+                    Style::new().fg(pct_color(swap_pct)),
+                ),
                 Span::raw(format!(
                     "  {} / {}",
                     fmt_kb(m.swap_used_kb),
