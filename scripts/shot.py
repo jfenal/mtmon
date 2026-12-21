@@ -186,7 +186,7 @@ class Term:
     def csi(self, params, final):
         priv = params.startswith("?")
         p = [int(x) for x in re.findall(r"\d+", params)] if not priv else []
-        if final == "H" or final == "f":
+        if final in ("H", "f"):
             self.y = (p[0] - 1) if len(p) > 0 else 0
             self.x = (p[1] - 1) if len(p) > 1 else 0
             self.y = max(0, min(self.y, self.rows - 1))
@@ -201,7 +201,7 @@ class Term:
             self.x = max(self.x - (p[0] if p else 1), 0)
         elif final == "J":
             mode = p[0] if p else 0
-            if mode == 2 or mode == 3:
+            if mode in (2, 3):
                 self.grid = [[Cell() for _ in range(self.cols)] for _ in range(self.rows)]
             elif mode == 0:
                 self._erase_line_end()

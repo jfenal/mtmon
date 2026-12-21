@@ -722,23 +722,18 @@ impl Ui {
     /// selection yet, selects the first panel. Returns whether the selection
     /// changed and the screen needs a repaint.
     pub fn select_next(&mut self) -> bool {
-        let n = self.panels.len();
-        if n == 0 {
-            return false;
-        }
-        let cur = self
-            .active
-            .and_then(|v| self.panels.iter().position(|p| p.view == v));
-        let next = match cur {
-            None => 0,
-            Some(i) => (i + 1) % n,
-        };
-        self.active = Some(self.panels[next].view);
-        true
+        self.select_panel(true)
     }
 
     /// Select the previous panel in the stack (`Shift+Tab`), wrapping around.
+    /// With no selection yet, selects the last panel.
     pub fn select_prev(&mut self) -> bool {
+        self.select_panel(false)
+    }
+
+    /// Shared walk behind `select_next`/`select_prev`: with no selection yet,
+    /// `forward` starts at the first panel and `backward` at the last.
+    fn select_panel(&mut self, forward: bool) -> bool {
         let n = self.panels.len();
         if n == 0 {
             return false;
@@ -747,8 +742,10 @@ impl Ui {
             .active
             .and_then(|v| self.panels.iter().position(|p| p.view == v));
         let next = match cur {
-            None => n - 1,
+            Some(i) if forward => (i + 1) % n,
             Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
         };
         self.active = Some(self.panels[next].view);
         true
@@ -979,10 +976,9 @@ impl Ui {
         // takes the whole content area, so the startup screen and --view/
         // --cycle output look exactly like the old single view.
         //
-        // Issue #19: heights are fixed reservations. A resize re-clips the
-        // stack — panels appear or disappear as rows become available — but
-        // no surviving panel changes height and no sibling is reflowed to
-        // fit; content taller than its panel scrolls inside it instead.
+        // Issue #19: heights are fixed reservations — a resize re-clips the
+        // stack (panels appear or disappear as rows become available) but
+        // never reflows a surviving panel; taller content scrolls inside it.
         // nmon clips everything below the first panel that does not fit;
         // mtmon skips that panel and keeps drawing shorter ones that still
         // fit (documented divergence).
@@ -1152,13 +1148,14 @@ impl Ui {
             breadcrumb.push_str(&format!(" ▼{hidden}"));
         }
         // Width budget: " host " + "up ..  " + "load ..  " + "interval ..s  "
-        // + "{breadcrumb} " adds 27 chars of chrome around the variable parts.
+        // + "{breadcrumb} " adds fixed chars of chrome around the variables.
+        const CHROME_W: usize = 27;
         let used: usize = self.host.chars().count()
             + up.chars().count()
             + load.chars().count()
             + iv.chars().count()
             + breadcrumb.chars().count()
-            + 27;
+            + CHROME_W;
         if used <= area.width as usize {
             let line = Line::from(vec![
                 Span::styled(
@@ -1387,15 +1384,19 @@ impl Ui {
         let block = panel(title.to_string(), self.no_box);
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let avg_w = if self.long_avg { 12 } else { 0 };
-        let bar_w = inner.width.saturating_sub(14 + avg_w as u16) as usize;
+        // Bar budget: the `cpuNNN ` label + ` NN.N%` column costs 14 chars;
+        // the `  avg NN.N%` long-average column costs 12 more.
+        const LABEL_PCT_W: u16 = 14;
+        const AVG_COL_W: u16 = 12;
+        let avg_w = if self.long_avg { AVG_COL_W } else { 0 };
+        let bar_w = inner.width.saturating_sub(LABEL_PCT_W + avg_w) as usize;
         let mut lines: Vec<Line> = per_core
             .iter()
             .enumerate()
             .map(|(i, p)| {
                 let mut spans = vec![
                     Span::styled(format!("cpu{i:<3} "), DIM),
-                    Span::styled(bar(*p, bar_w), Style::new().fg(pct_color(*p))),
+                    Span::styled(pct_bar(*p, bar_w), Style::new().fg(pct_color(*p))),
                     Span::styled(format!(" {:>5.1}%", p), Style::new().fg(pct_color(*p))),
                 ];
                 if self.long_avg {
@@ -1428,6 +1429,8 @@ impl Ui {
         }
         // one column = 3-char bar (centred on col 2) + 2 blank gutters
         const COL: usize = 5;
+        // cap bar rows per group so a few cores do not get absurdly tall bars
+        const MAX_BAR_H: usize = 12;
         let label_rows = if self.long_avg { 3 } else { 2 };
         let cols = (inner.width as usize / COL).max(1);
         let groups: Vec<&[f64]> = per_core.chunks(cols).collect();
@@ -1435,7 +1438,7 @@ impl Ui {
         let h = (inner.height as usize)
             .saturating_sub(groups.len() * label_rows)
             .div_euclid(groups.len())
-            .clamp(1, 12);
+            .clamp(1, MAX_BAR_H);
 
         let mut lines: Vec<Line> = Vec::new();
         for (g, group) in groups.iter().enumerate() {
@@ -1507,16 +1510,25 @@ impl Ui {
         } else {
             0.0
         };
-        let bar_w = inner.width.saturating_sub(26) as usize;
+        // `used  `/`swap  ` labels plus the right-hand `NNNN / NNNN` values
+        // leave 26 columns for the bars (KB width varies, so this is a budget).
+        const FLANK_W: u16 = 26;
+        let bar_w = inner.width.saturating_sub(FLANK_W) as usize;
         let mut lines = vec![Line::from(vec![
             Span::styled("used  ", LABEL),
-            Span::styled(bar(used_pct, bar_w), Style::new().fg(pct_color(used_pct))),
+            Span::styled(
+                pct_bar(used_pct, bar_w),
+                Style::new().fg(pct_color(used_pct)),
+            ),
             Span::raw(format!("  {} / {}", fmt_kb(m.used_kb), fmt_kb(m.total_kb))),
         ])];
         if m.swap_total_kb > 0 {
             lines.push(Line::from(vec![
                 Span::styled("swap  ", LABEL),
-                Span::styled(bar(swap_pct, bar_w), Style::new().fg(pct_color(swap_pct))),
+                Span::styled(
+                    pct_bar(swap_pct, bar_w),
+                    Style::new().fg(pct_color(swap_pct)),
+                ),
                 Span::raw(format!(
                     "  {} / {}",
                     fmt_kb(m.swap_used_kb),
@@ -1592,7 +1604,10 @@ impl Ui {
             );
             return;
         }
-        let bar_w = inner.width.saturating_sub(26) as usize;
+        // `cpuNNN ` labels plus the `NNNN / NNNN MHz` values leave 26 columns
+        // for the bars.
+        const FLANK_W: u16 = 26;
+        let bar_w = inner.width.saturating_sub(FLANK_W) as usize;
         let mut lines: Vec<Line> = s
             .freqs
             .iter()
@@ -1610,7 +1625,7 @@ impl Ui {
                 };
                 Line::from(vec![
                     Span::styled(format!("cpu{i:<3} "), DIM),
-                    Span::styled(bar(pct, bar_w), LABEL),
+                    Span::styled(pct_bar(pct, bar_w), LABEL),
                     Span::raw(val),
                 ])
             })
@@ -1963,7 +1978,7 @@ impl Ui {
                     let spans: Vec<Span> = row
                         .iter()
                         .map(|d| {
-                            let busy = (d.busy_pct as usize).clamp(0, 99);
+                            let busy = (d.busy_pct as usize).clamp(0, RAMP.len() - 1);
                             Span::styled(
                                 (RAMP[busy] as char).to_string(),
                                 Style::new().fg(pct_color(d.busy_pct)),
@@ -2204,11 +2219,14 @@ impl Ui {
         f.render_widget(block, area);
 
         let visible = &procs[scroll..];
+        // Fixed columns before COMMAND; widths match the header formats below.
+        const ARGS_PREFIX_W: usize = 23;
+        const FULL_PREFIX_W: usize = 61;
         let (header, prefix) = if self.args_mode {
             // nmon args-only mode: PID, %CPU, resident size, full command.
             (
                 format!("{:>7} {:>5} {:>8} {}", "PID", "CPU%", "MEM", "COMMAND"),
-                23usize,
+                ARGS_PREFIX_W,
             )
         } else {
             (
@@ -2216,7 +2234,7 @@ impl Ui {
                     "{:>7} {:<16} {:>3} {:>3} {:^2} {:>5} {:>8} {:>8} {}",
                     "PID", "NAME", "PRI", "NI", "ST", "CPU%", "MEM", "IO", "COMMAND"
                 ),
-                61usize,
+                FULL_PREFIX_W,
             )
         };
         let cmd_w = inner.width.saturating_sub(prefix as u16) as usize;
@@ -2321,7 +2339,8 @@ fn nz(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-fn bar(pct: f64, width: usize) -> String {
+/// Fill `width` cells proportional to `pct` (0-100): █ filled, ░ empty.
+fn pct_bar(pct: f64, width: usize) -> String {
     let n = ((pct.clamp(0.0, 100.0) / 100.0) * width as f64) as usize;
     "█".repeat(n) + &"░".repeat(width.saturating_sub(n))
 }

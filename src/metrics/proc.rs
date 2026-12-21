@@ -51,6 +51,8 @@ fn read_proc(root: &str, pid: u32) -> Option<ProcRaw> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let name = stat[open + 1..close].to_string();
+    // Fields after `(comm)`; f[i] is proc(5) field i+3: [0]=state,
+    // [11]=utime, [12]=stime, [15]=priority, [16]=nice. Thirteen reach stime.
     let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
     if f.len() < 13 {
         return None;

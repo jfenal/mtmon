@@ -95,6 +95,9 @@ pub fn sampler_loop(interval: Arc<AtomicU64>, out: Arc<Mutex<Option<Snapshot>>>)
     }
 }
 
+/// User-clock tick rate. `getconf CLK_TCK` is the portable query; the 100
+/// default is the POSIX minimum (and what nmon assumes), used when getconf
+/// is absent or its output is unexpected.
 fn clk_tck() -> u64 {
     std::process::Command::new("getconf")
         .arg("CLK_TCK")
