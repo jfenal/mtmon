@@ -322,9 +322,19 @@ fn run(
         cycling.then(|| Instant::now() + Duration::from_millis(cycle_period_ms));
 
     loop {
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-        {
+        // Issue #19: a resize needs no layout work — panel heights are fixed
+        // reservations and the stack re-clips on the next draw — but it does
+        // need an immediate redraw, so the screen is not left stale until
+        // the next sampling tick.
+        let mut key = None;
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(k) => key = Some(k),
+                Event::Resize(_, _) => force = true,
+                _ => {}
+            }
+        }
+        if let Some(key) = key {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 break;
             }
@@ -348,7 +358,7 @@ fn run(
                 }
                 continue;
             }
-            let panels_before = ui.panels.clone();
+            let panels_before = ui.views();
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('h') | KeyCode::Char('?') => {
@@ -389,22 +399,22 @@ fn run(
                 }
                 KeyCode::Char('u') if ui.has(ui::View::Proc) => {
                     ui.args_mode = !ui.args_mode;
-                    ui.proc_scroll = 0;
+                    ui.set_proc_scroll(0);
                 }
                 KeyCode::Up if ui.has(ui::View::Proc) => {
-                    ui.proc_scroll = ui.proc_scroll.saturating_sub(1)
+                    ui.set_proc_scroll(ui.proc_scroll().saturating_sub(1))
                 }
                 KeyCode::Down if ui.has(ui::View::Proc) => {
-                    ui.proc_scroll = ui.proc_scroll.saturating_add(1)
+                    ui.set_proc_scroll(ui.proc_scroll().saturating_add(1))
                 }
                 KeyCode::PageUp if ui.has(ui::View::Proc) => {
-                    ui.proc_scroll = ui.proc_scroll.saturating_sub(ui.proc_rows.max(1))
+                    ui.set_proc_scroll(ui.proc_scroll().saturating_sub(ui.proc_rows.max(1)))
                 }
                 KeyCode::PageDown if ui.has(ui::View::Proc) => {
-                    ui.proc_scroll = ui.proc_scroll.saturating_add(ui.proc_rows.max(1))
+                    ui.set_proc_scroll(ui.proc_scroll().saturating_add(ui.proc_rows.max(1)))
                 }
-                KeyCode::Home if ui.has(ui::View::Proc) => ui.proc_scroll = 0,
-                KeyCode::End if ui.has(ui::View::Proc) => ui.proc_scroll = usize::MAX,
+                KeyCode::Home if ui.has(ui::View::Proc) => ui.set_proc_scroll(0),
+                KeyCode::End if ui.has(ui::View::Proc) => ui.set_proc_scroll(usize::MAX),
                 KeyCode::Char('g') => {
                     if gfx.is_some() {
                         gfx_on = !gfx_on;
@@ -425,7 +435,7 @@ fn run(
                 }
                 KeyCode::Char('.') => {
                     ui.busy_only = !ui.busy_only;
-                    ui.proc_scroll = 0;
+                    ui.set_proc_scroll(0);
                     force = true;
                 }
                 KeyCode::Char(' ') => force = true,
@@ -442,7 +452,7 @@ fn run(
             }
             // A manual panel toggle restarts the cycle timer so the choice is
             // not immediately replaced by the next auto-advance.
-            if cycling && ui.panels != panels_before {
+            if cycling && ui.views() != panels_before {
                 next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
             }
         }
@@ -457,7 +467,7 @@ fn run(
             } else if let Some(at) = next_cycle_at
                 && Instant::now() >= at
             {
-                let last = ui.panels.last().copied().unwrap_or(ui::View::Cpu);
+                let last = ui.panels.last().map(|p| p.view).unwrap_or(ui::View::Cpu);
                 ui.solo(last.next());
                 next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
                 force = true;
@@ -515,7 +525,7 @@ fn bump_interval(interval: &AtomicU64, factor: f64) {
 
 fn set_sort(ui: &mut Ui, sort: ui::ProcSort) {
     ui.sort_mode = sort;
-    ui.proc_scroll = 0;
+    ui.set_proc_scroll(0);
 }
 
 /// Renders CPU history as an RGBA bar graph, one pixel column per cell

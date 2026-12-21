@@ -118,6 +118,53 @@ impl View {
     }
 }
 
+/// How the enabled panels are arranged on screen. The vertical stack is the
+/// only layout today — nmon's single column of full-width panels; column
+/// layouts land with the multi-column support, at which point the same
+/// panel objects get placed by a different policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelLayout {
+    /// One column: panels stack top to bottom, each at its reserved height,
+    /// clipped at the bottom edge.
+    #[default]
+    Stack,
+}
+
+/// One panel instance in the layout: the view it draws, the rows it
+/// reserves, where the last layout pass put it, and where its content is
+/// scrolled.
+///
+/// Issue #19 keeps every panel a fixed-size window: `height` is set once
+/// (defaulting to the measured [`View::rows`]) and never recomputed from
+/// content, so refreshes and resizes never reflow the stack — a panel that
+/// no longer fits is clipped, and content taller than the panel scrolls
+/// inside it (`scroll`) instead of growing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Panel {
+    /// The view this panel draws.
+    pub view: View,
+    /// Rows reserved for this panel in the stack, borders and title included.
+    pub height: u16,
+    /// Screen area the last layout pass gave this panel; zero height when
+    /// it was clipped off the bottom of the stack.
+    pub rect: Rect,
+    /// First visible content row. Only scrollable panels use it; the draw
+    /// clamps it against the content on every frame.
+    pub scroll: usize,
+}
+
+impl Panel {
+    /// A panel at its measured default height, scrolled to the top.
+    pub fn new(view: View) -> Self {
+        Self {
+            view,
+            height: view.rows(),
+            rect: Rect::default(),
+            scroll: 0,
+        }
+    }
+}
+
 /// Sort mode of the process view, mirroring nmon's t-view sort keys.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcSort {
@@ -261,16 +308,16 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const LABEL: Style = Style::new().fg(Color::Cyan);
 
 pub struct Ui {
-    /// nmon-style vertical stack of enabled panels, in display order. Always
+    /// Enabled panels in display order, each a fixed-height window. Always
     /// at least one panel: toggling the last one off is a no-op. The view
     /// keys (`c m M n N d o G j p t k`) toggle panels; `--view` and the
     /// auto-cycle solo one panel at a time.
-    pub panels: Vec<View>,
+    pub panels: Vec<Panel>,
+    /// How the panels are arranged on screen (see [`PanelLayout`]).
+    pub layout: PanelLayout,
     pub sort_mode: ProcSort,
     /// Process view shows command lines (nmon `u` args-only mode).
     pub args_mode: bool,
-    /// First visible row of the process list; clamped when drawn.
-    pub proc_scroll: usize,
     pub show_help: bool,
     pub help_scroll: u16,
     /// Pixel graphics mode: suppresses the text sparkline so the pixel
@@ -324,10 +371,10 @@ impl Ui {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
         Self {
-            panels: vec![View::Cpu],
+            panels: vec![Panel::new(View::Cpu)],
+            layout: PanelLayout::default(),
             sort_mode: ProcSort::default(),
             args_mode: false,
-            proc_scroll: 0,
             show_help: false,
             help_scroll: 0,
             graphics: false,
@@ -369,14 +416,34 @@ impl Ui {
 
     /// Whether `view` is currently in the panel stack.
     pub fn has(&self, view: View) -> bool {
-        self.panels.contains(&view)
+        self.panels.iter().any(|p| p.view == view)
+    }
+
+    /// The panel showing `view`, if it is in the stack.
+    pub fn panel(&self, view: View) -> Option<&Panel> {
+        self.panels.iter().find(|p| p.view == view)
+    }
+
+    /// Mutable access to the panel showing `view`.
+    pub fn panel_mut(&mut self, view: View) -> Option<&mut Panel> {
+        self.panels.iter_mut().find(|p| p.view == view)
+    }
+
+    /// The views in the stack, in display order.
+    pub fn views(&self) -> Vec<View> {
+        self.panels.iter().map(|p| p.view).collect()
     }
 
     /// Show only `view`: used by `--view` and by the auto-cycle, which walks
-    /// the panels one at a time for screenshots.
+    /// the panels one at a time for screenshots. A panel already in the stack
+    /// keeps its reserved height and scroll; a new one starts at its
+    /// measured default height.
     pub fn solo(&mut self, view: View) {
-        self.panels = vec![view];
-        self.proc_scroll = 0;
+        let panel = match self.panels.iter().position(|p| p.view == view) {
+            Some(i) => self.panels.remove(i),
+            None => Panel::new(view),
+        };
+        self.panels = vec![panel];
     }
 
     /// nmon-style toggle: add `view` to the stack or remove it. The stack
@@ -385,12 +452,33 @@ impl Ui {
     pub fn toggle_panel(&mut self, view: View) {
         if self.has(view) {
             if self.panels.len() > 1 {
-                self.panels.retain(|&v| v != view);
+                self.panels.retain(|p| p.view != view);
             }
         } else {
-            self.panels.push(view);
+            self.panels.push(Panel::new(view));
         }
-        self.proc_scroll = 0;
+    }
+
+    /// Scroll offset of the process panel's list.
+    pub fn proc_scroll(&self) -> usize {
+        self.panel(View::Proc).map(|p| p.scroll).unwrap_or(0)
+    }
+
+    /// Scroll the process panel's list. No-op when the panel is not in the
+    /// stack; out-of-range values are clamped against the content on the
+    /// next draw.
+    pub fn set_proc_scroll(&mut self, scroll: usize) {
+        if let Some(p) = self.panel_mut(View::Proc) {
+            p.scroll = scroll;
+        }
+    }
+
+    /// Clamp `view`'s scroll against its visible content: a resize, a
+    /// re-sort, or a filtered list can leave the scroll past the end.
+    fn clamp_scroll(&mut self, view: View, max: usize) {
+        if let Some(p) = self.panel_mut(view) {
+            p.scroll = p.scroll.min(max);
+        }
     }
 
     pub fn push_history(&mut self, snap: &Option<Snapshot>) {
@@ -440,26 +528,38 @@ impl Ui {
             Constraint::Length(1),
         ])
         .areas(f.area());
-        // Panel stack, nmon style: every enabled panel takes its fixed height
-        // in stack order; panels past the bottom edge are clipped and counted
-        // so the header can flag them. A lone panel takes the whole content
-        // area, so the startup screen and --view/--cycle output look exactly
-        // like the old single view.
+        // Panel stack, nmon style: every enabled panel takes its reserved
+        // height in stack order; panels past the bottom edge are clipped and
+        // counted so the header can flag them. A lone panel takes the whole
+        // content area, so the startup screen and --view/--cycle output look
+        // exactly like the old single view.
+        //
+        // Issue #19: heights are fixed reservations. A resize re-clips the
+        // stack — panels appear or disappear as rows become available — but
+        // no surviving panel changes height and no sibling is reflowed to
+        // fit; content taller than its panel scrolls inside it instead.
+        // nmon clips everything below the first panel that does not fit;
+        // mtmon skips that panel and keeps drawing shorter ones that still
+        // fit (documented divergence).
         let mut hidden = 0usize;
-        let mut stack: Vec<(View, u16)> = Vec::with_capacity(self.panels.len());
         let mut used = 0u16;
-        for &view in &self.panels {
-            if self.panels.len() == 1 {
-                stack.push((view, content.height));
-                break;
-            }
-            let h = view.rows();
-            if used + h > content.height {
-                hidden += 1;
+        let mut y = content.y;
+        let lone = self.panels.len() == 1;
+        for i in 0..self.panels.len() {
+            let h = if lone {
+                content.height
             } else {
-                stack.push((view, h));
-                used += h;
+                self.panels[i].height
+            };
+            if !lone && used + h > content.height {
+                self.panels[i].rect = Rect::default();
+                hidden += 1;
+                continue;
             }
+            let rect = Rect::new(content.x, y, content.width, h);
+            self.panels[i].rect = rect;
+            used += h;
+            y += h;
         }
         self.draw_header(f, header, snap, hidden);
         if !self.has(View::Cpu) {
@@ -467,10 +567,11 @@ impl Ui {
             // anchor so the overlay never lands on the wrong panel.
             self.graph_rect = Rect::default();
         }
-        let mut y = content.y;
-        for (view, h) in stack {
-            self.draw_panel(f, view, Rect::new(content.x, y, content.width, h), snap);
-            y += h;
+        for i in 0..self.panels.len() {
+            let panel = self.panels[i];
+            if panel.rect.height > 0 {
+                self.draw_panel(f, panel.view, panel.rect, snap);
+            }
         }
         self.draw_footer(f, footer);
         if self.show_help {
@@ -516,7 +617,7 @@ impl Ui {
         let mut breadcrumb: String = self
             .panels
             .iter()
-            .map(|v| v.name())
+            .map(|p| p.view.name())
             .collect::<Vec<_>>()
             .join(" ");
         if hidden > 0 {
@@ -1539,13 +1640,17 @@ impl Ui {
         let rows = inner.height.saturating_sub(1) as usize; // header row
         self.proc_rows = rows;
         let max_scroll = procs.len().saturating_sub(rows);
-        self.proc_scroll = self.proc_scroll.min(max_scroll);
-        let title = if self.proc_scroll > 0 {
+        // Clamp on every draw: the reserved panel height, a re-sort, the
+        // `.` filter and a terminal resize can all leave the scroll past
+        // the end of the list (issue #19).
+        self.clamp_scroll(View::Proc, max_scroll);
+        let scroll = self.proc_scroll();
+        let title = if scroll > 0 {
             format!(
                 " processes (by {}, {}-{}) ",
                 self.sort_mode.label(),
-                self.proc_scroll + 1,
-                (self.proc_scroll + rows).min(procs.len())
+                scroll + 1,
+                (scroll + rows).min(procs.len())
             )
         } else {
             format!(" processes (by {}) ", self.sort_mode.label())
@@ -1553,7 +1658,7 @@ impl Ui {
         let block = panel(title, self.no_box);
         f.render_widget(block, area);
 
-        let visible = &procs[self.proc_scroll..];
+        let visible = &procs[scroll..];
         let (header, prefix) = if self.args_mode {
             // nmon args-only mode: PID, %CPU, resident size, full command.
             (
@@ -1991,21 +2096,105 @@ mod tests {
     #[test]
     fn panel_stack_toggle_solo_and_minimum() {
         let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
-        assert_eq!(ui.panels, vec![View::Cpu]);
+        assert_eq!(ui.views(), vec![View::Cpu]);
 
         ui.toggle_panel(View::Mem);
-        assert_eq!(ui.panels, vec![View::Cpu, View::Mem]);
+        assert_eq!(ui.views(), vec![View::Cpu, View::Mem]);
         ui.toggle_panel(View::Cpu);
-        assert_eq!(ui.panels, vec![View::Mem]);
+        assert_eq!(ui.views(), vec![View::Mem]);
 
         // The last panel cannot be toggled off.
         ui.toggle_panel(View::Mem);
-        assert_eq!(ui.panels, vec![View::Mem]);
+        assert_eq!(ui.views(), vec![View::Mem]);
 
         ui.solo(View::Kernel);
-        assert_eq!(ui.panels, vec![View::Kernel]);
+        assert_eq!(ui.views(), vec![View::Kernel]);
         assert!(ui.has(View::Kernel));
         assert!(!ui.has(View::Cpu));
+    }
+
+    /// Panel heights are fixed reservations (issue #19): they default to the
+    /// view's measured rows and survive toggles and soloes unchanged, so no
+    /// refresh can reflow the stack.
+    #[test]
+    fn panel_heights_are_fixed_reservations() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        assert_eq!(ui.panel(View::Cpu).unwrap().height, View::Cpu.rows());
+        assert_eq!(ui.panel(View::Mem).unwrap().height, View::Mem.rows());
+
+        // Removing a panel leaves the survivor's height alone.
+        ui.toggle_panel(View::Cpu);
+        assert_eq!(ui.views(), vec![View::Mem]);
+        assert_eq!(ui.panel(View::Mem).unwrap().height, View::Mem.rows());
+
+        // A panel already in the stack keeps its window when soloed...
+        ui.toggle_panel(View::Kernel);
+        ui.solo(View::Kernel);
+        assert_eq!(ui.views(), vec![View::Kernel]);
+        assert_eq!(ui.panel(View::Kernel).unwrap().height, View::Kernel.rows());
+
+        // ...and a fresh panel starts at its measured default.
+        ui.solo(View::Cpu);
+        assert_eq!(ui.panel(View::Cpu).unwrap().height, View::Cpu.rows());
+    }
+
+    /// A resize re-clips the stack: clipped panels come back as rows become
+    /// available, at their reserved height and in stack order. Surviving
+    /// panels never change height — nothing is proportionally reflowed.
+    #[test]
+    fn resize_recips_stack_without_reflow() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem); // Cpu 12 + Mem 22 = 34 reserved rows
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+
+        // The content area is 14 rows: the cpu panel's 12 fit, the memory
+        // panel's 22 do not, so memory is clipped off the bottom.
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        assert_eq!(ui.panel(View::Cpu).unwrap().rect.height, View::Cpu.rows());
+        assert_eq!(ui.panel(View::Mem).unwrap().rect.height, 0);
+
+        // Growing the terminal brings memory back at its reserved height,
+        // below the cpu panel and unchanged by the resize.
+        term.backend_mut().resize(80, 40);
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        let cpu = ui.panel(View::Cpu).unwrap().rect;
+        let mem = ui.panel(View::Mem).unwrap().rect;
+        assert_eq!(cpu.height, View::Cpu.rows());
+        assert_eq!(mem.height, View::Mem.rows());
+        assert_eq!(mem.y, cpu.y + cpu.height);
+
+        // Shrinking clips again; the stack order and reserved heights hold.
+        term.backend_mut().resize(80, 16);
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        assert_eq!(ui.panel(View::Mem).unwrap().rect.height, 0);
+        assert_eq!(ui.panel(View::Cpu).unwrap().height, View::Cpu.rows());
+    }
+
+    /// Scroll positions live on the panel and are clamped against the
+    /// content whenever it shrinks (resize, sort, filter), never past the
+    /// end of the list.
+    #[test]
+    fn proc_scroll_clamps_to_content() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.solo(View::Proc);
+        ui.set_proc_scroll(usize::MAX);
+        ui.clamp_scroll(View::Proc, 4);
+        assert_eq!(ui.proc_scroll(), 4);
+
+        // Clamping is a no-op while the content still fits below.
+        ui.clamp_scroll(View::Proc, 10);
+        assert_eq!(ui.proc_scroll(), 4);
+
+        // Scrolling past a list that grew is allowed...
+        ui.set_proc_scroll(50);
+        ui.clamp_scroll(View::Proc, 100);
+        assert_eq!(ui.proc_scroll(), 50);
+
+        // ...and the proc panel missing from the stack is a no-op.
+        ui.solo(View::Cpu);
+        ui.set_proc_scroll(9);
+        assert_eq!(ui.proc_scroll(), 0);
     }
 
     /// Every panel reserves a positive fixed height, so the stack layout
