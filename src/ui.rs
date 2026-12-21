@@ -9,6 +9,7 @@ use std::{
 use ratatui::{
     Frame,
     buffer::Buffer,
+    crossterm::event::{MouseButton, MouseEvent, MouseEventKind},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -208,6 +209,27 @@ impl Panel {
     }
 }
 
+/// Smallest panel a mouse drag can leave on screen: the title row, one
+/// content row, and the bottom border (issue #22).
+const MIN_PANEL_H: u16 = 3;
+
+/// An in-progress mouse drag on a panel boundary (issue #22). The drag
+/// anchor is the pointer's start row and the two reserved heights at the
+/// moment the button went down; every motion event re-derives both heights
+/// from that anchor, so the pair always sums to the same total and the
+/// resize cannot drift.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    /// Boundary being dragged: index `i`, between panels `i` and `i + 1`.
+    boundary: usize,
+    /// Pointer row when the button went down.
+    start_row: u16,
+    /// Reserved height of the panel above the boundary at drag start.
+    start_top: u16,
+    /// Reserved height of the panel below the boundary at drag start.
+    start_bottom: u16,
+}
+
 /// Sort mode of the process view, mirroring nmon's t-view sort keys.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcSort {
@@ -358,6 +380,14 @@ pub struct Ui {
     pub panels: Vec<Panel>,
     /// How the panels are arranged on screen (see [`PanelLayout`]).
     pub layout: PanelLayout,
+    /// Height of the content area in the last draw: the upper bound a mouse
+    /// drag can resize a panel to (issue #22).
+    content_h: u16,
+    /// The panel boundary being dragged with the mouse, if any (issue #22).
+    drag: Option<Drag>,
+    /// The panel boundary under the mouse pointer, for the hover highlight
+    /// (issue #22).
+    hover: Option<usize>,
     pub sort_mode: ProcSort,
     /// Process view shows command lines (nmon `u` args-only mode).
     pub args_mode: bool,
@@ -416,6 +446,9 @@ impl Ui {
         Self {
             panels: vec![Panel::new(View::Cpu)],
             layout: PanelLayout::default(),
+            content_h: 0,
+            drag: None,
+            hover: None,
             sort_mode: ProcSort::default(),
             args_mode: false,
             show_help: false,
@@ -524,6 +557,98 @@ impl Ui {
         }
     }
 
+    /// Screen row of boundary `i` (issue #22): the top — title — row of the
+    /// panel below it. None when either side of the boundary is clipped off
+    /// the bottom of the stack.
+    fn boundary_row(&self, i: usize) -> Option<u16> {
+        let bottom = self.panels.get(i + 1)?;
+        if self.panels.get(i)?.rect.height == 0 || bottom.rect.height == 0 {
+            return None;
+        }
+        Some(bottom.rect.y)
+    }
+
+    /// Index of the panel boundary hit by screen row `row`: boundary `i`
+    /// sits between panels `i` and `i + 1`. None for a lone stack, clipped
+    /// panels, and the header and footer rows.
+    pub fn boundary_at(&self, row: u16) -> Option<usize> {
+        (0..self.panels.len().saturating_sub(1)).find(|&i| self.boundary_row(i) == Some(row))
+    }
+
+    /// Handle one mouse event (issue #22). Returns true when the screen
+    /// changed and the caller should repaint. Mouse capture is best-effort:
+    /// terminals that do not report mouse events simply never call this, and
+    /// every keyboard path keeps working.
+    pub fn mouse(&mut self, m: MouseEvent) -> bool {
+        // The help screen is modal: while it is up, the stack ignores mouse
+        // input entirely.
+        if self.show_help {
+            return false;
+        }
+        match m.kind {
+            // Motion with no button updates the hover highlight. Some
+            // terminals also report motion during a drag as Moved, so feed
+            // it to the drag instead.
+            MouseEventKind::Moved => {
+                if self.drag.is_some() {
+                    return self.drag_to(m.row);
+                }
+                let hover = self.boundary_at(m.row);
+                if hover == self.hover {
+                    return false;
+                }
+                self.hover = hover;
+                true
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(i) = self.boundary_at(m.row) else {
+                    return false;
+                };
+                self.drag = Some(Drag {
+                    boundary: i,
+                    start_row: m.row,
+                    start_top: self.panels[i].height,
+                    start_bottom: self.panels[i + 1].height,
+                });
+                self.hover = Some(i);
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_to(m.row),
+            MouseEventKind::Up(MouseButton::Left) => self.drag.take().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Move the dragged boundary so it sits under screen row `row`. Both
+    /// panels of the pair keep their sum; each is clamped to
+    /// [`MIN_PANEL_H`], and the panel above to the content area. Returns
+    /// false when nothing changed (clamped, or no drag in progress).
+    fn drag_to(&mut self, row: u16) -> bool {
+        let Some(drag) = self.drag else {
+            return false;
+        };
+        let i = drag.boundary;
+        if i + 1 >= self.panels.len() {
+            // The stack changed under the pointer mid-drag (a panel was
+            // toggled off): the boundary is gone, drop the drag.
+            self.drag = None;
+            return false;
+        }
+        let lo = i32::from(MIN_PANEL_H);
+        let hi = i32::from(self.content_h.saturating_sub(MIN_PANEL_H))
+            .min(i32::from(drag.start_top) + i32::from(drag.start_bottom) - i32::from(MIN_PANEL_H))
+            .max(lo);
+        let delta = i32::from(row) - i32::from(drag.start_row);
+        let new_top = (i32::from(drag.start_top) + delta).clamp(lo, hi) as u16;
+        let new_bottom = drag.start_top + drag.start_bottom - new_top;
+        if (self.panels[i].height, self.panels[i + 1].height) == (new_top, new_bottom) {
+            return false;
+        }
+        self.panels[i].height = new_top;
+        self.panels[i + 1].height = new_bottom;
+        true
+    }
+
     pub fn push_history(&mut self, snap: &Option<Snapshot>) {
         let Some(s) = snap else { return };
         let dt = self.interval.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -571,6 +696,7 @@ impl Ui {
             Constraint::Length(1),
         ])
         .areas(f.area());
+        self.content_h = content.height;
         // Panel stack, nmon style: every enabled panel takes its reserved
         // height in stack order; panels past the bottom edge are clipped and
         // counted so the header can flag them. A lone panel takes the whole
@@ -616,6 +742,7 @@ impl Ui {
                 self.draw_panel(f, panel.view, panel.rect, snap);
             }
         }
+        self.draw_boundary_feedback(f);
         self.draw_footer(f, footer);
         if self.show_help {
             self.draw_help(f);
@@ -639,6 +766,25 @@ impl Ui {
             View::Filesystem => self.draw_fs(f, area, snap),
             View::Proc => self.draw_proc(f, area, snap),
             View::Kernel => self.draw_kernel(f, area, snap),
+        }
+    }
+
+    /// Hover/drag feedback for panel boundaries (issue #22): tint the
+    /// boundary row — the title row of the panel below the boundary — so the
+    /// drag target is visible. In `bw` mode the tint is stripped with the
+    /// rest of the colours; that is the one mode without feedback.
+    fn draw_boundary_feedback(&self, f: &mut Frame) {
+        let Some(i) = self.drag.map(|d| d.boundary).or(self.hover) else {
+            return;
+        };
+        let Some(row) = self.boundary_row(i) else {
+            return;
+        };
+        let buf = f.buffer_mut();
+        for x in 0..buf.area().width {
+            if let Some(cell) = buf.cell_mut((x, row)) {
+                cell.bg = Color::DarkGray;
+            }
         }
     }
 
@@ -721,7 +867,7 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 35] = [
+        const KEYS: [(&str, &str); 36] = [
             ("c", "toggle the cpu panel"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
             ("l", "long-term 1/5/15 minute cpu averages (cpu panel)"),
@@ -735,6 +881,10 @@ impl Ui {
             ("j", "toggle the filesystem panel"),
             ("p / t", "toggle the process panel"),
             ("k", "toggle the kernel panel"),
+            (
+                "mouse",
+                "drag the border row between two panels to resize them",
+            ),
             ("s", "cycle process sort: nice, cpu, memory, i-o"),
             (
                 "1 3 4 5",
@@ -2287,5 +2437,92 @@ mod tests {
         for v in View::ALL {
             assert!(v.rows() >= 4, "{v:?} has rows() == {}", v.rows());
         }
+    }
+
+    fn mouse_event(kind: MouseEventKind, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    /// Issue #22: boundary hit-testing, the drag-resize with its clamps, the
+    /// hover highlight state, and drag teardown.
+    #[test]
+    fn mouse_drag_resizes_panel_boundary() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem); // Cpu 12 + Mem 22 = 34 reserved rows
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 60)).unwrap();
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+
+        // The boundary is the memory panel's title row: header (1) + cpu (12).
+        let boundary = 1 + View::Cpu.rows();
+        assert_eq!(ui.boundary_at(boundary), Some(0));
+        assert_eq!(ui.boundary_at(boundary - 1), None);
+        assert_eq!(ui.boundary_at(boundary + 1), None);
+
+        // Hover highlights the boundary; moving off clears it, and a repeat
+        // event with no state change repaints nothing.
+        assert!(ui.mouse(mouse_event(MouseEventKind::Moved, boundary)));
+        assert_eq!(ui.hover, Some(0));
+        assert!(ui.mouse(mouse_event(MouseEventKind::Moved, boundary + 3)));
+        assert_eq!(ui.hover, None);
+        assert!(!ui.mouse(mouse_event(MouseEventKind::Moved, boundary + 3)));
+
+        // Press on the boundary starts the drag...
+        assert!(ui.mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            boundary
+        )));
+        assert!(ui.drag.is_some());
+
+        // ...dragging down 4 rows grows cpu to 16 and shrinks memory to 18,
+        // and the next draw places them accordingly.
+        assert!(ui.mouse(mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            boundary + 4
+        )));
+        assert_eq!(ui.panel(View::Cpu).unwrap().height, 16);
+        assert_eq!(ui.panel(View::Mem).unwrap().height, 18);
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        assert_eq!(ui.panel(View::Mem).unwrap().rect.y, 1 + 16);
+
+        // Dragging back up past the minimum clamps: cpu stops at the minimum
+        // and memory keeps the difference — the pair always sums to 34.
+        assert!(ui.mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), 0)));
+        assert_eq!(ui.panel(View::Cpu).unwrap().height, MIN_PANEL_H);
+        assert_eq!(ui.panel(View::Mem).unwrap().height, 34 - MIN_PANEL_H);
+
+        // Release ends the drag; further drag events are inert.
+        assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 0)));
+        assert!(ui.drag.is_none());
+        assert!(!ui.mouse(mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            boundary + 4
+        )));
+        assert_eq!(ui.panel(View::Cpu).unwrap().height, MIN_PANEL_H);
+    }
+
+    /// Boundaries exist only between two visible panels: a lone panel takes
+    /// the whole content area and has none, and a panel clipped off the
+    /// bottom of the stack cannot be resized against.
+    #[test]
+    fn no_boundary_without_two_visible_panels() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 60)).unwrap();
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        assert_eq!(ui.boundary_at(1), None); // lone panel, no boundary
+
+        ui.toggle_panel(View::Mem);
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        assert_eq!(ui.boundary_at(1 + View::Cpu.rows()), Some(0));
+
+        // Shrink below the stack: memory clips away and its boundary with it.
+        term.backend_mut().resize(80, 16);
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        assert_eq!(ui.panel(View::Mem).unwrap().rect.height, 0);
+        assert_eq!(ui.boundary_at(1 + View::Cpu.rows()), None);
     }
 }

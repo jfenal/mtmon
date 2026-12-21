@@ -12,7 +12,7 @@ use std::{
 use ratatui::{
     Terminal,
     crossterm::{
-        event::{self, Event, KeyCode, KeyModifiers},
+        event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
@@ -24,7 +24,7 @@ use ui::Ui;
 fn main() {
     panic::set_hook(Box::new(|info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         eprintln!("mtmon: {info}");
     }));
 
@@ -295,6 +295,10 @@ fn run(
 
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Mouse capture for panel-boundary resizing (issue #22). Terminals that
+    // do not support it simply never report mouse events; every keyboard
+    // path keeps working, so a failure here is not fatal.
+    let _ = execute!(stdout, EnableMouseCapture);
     let mut term = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
 
     let shared: Arc<Mutex<Option<metrics::Snapshot>>> = Arc::new(Mutex::new(None));
@@ -331,6 +335,9 @@ fn run(
             match event::read()? {
                 Event::Key(k) => key = Some(k),
                 Event::Resize(_, _) => force = true,
+                // Issue #22: mouse events drive the panel-boundary drag;
+                // `ui.mouse` ignores them while the modal help screen is up.
+                Event::Mouse(m) => force |= ui.mouse(m),
                 _ => {}
             }
         }
@@ -511,6 +518,7 @@ fn run(
     }
 
     disable_raw_mode()?;
+    let _ = execute!(term.backend_mut(), DisableMouseCapture);
     execute!(term.backend_mut(), LeaveAlternateScreen)?;
     Ok(())
 }
