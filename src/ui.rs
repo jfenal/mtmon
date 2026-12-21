@@ -230,6 +230,25 @@ struct Drag {
     start_bottom: u16,
 }
 
+/// An in-progress mouse drag that reorders the panel stack (issue #23). The
+/// dragged panel is identified by its view — views are unique in the stack,
+/// so the view survives the panel moving to a different index mid-drag.
+/// `row` is the current pointer row and `preview` the insertion target
+/// recomputed on every motion event.
+#[derive(Clone, Copy, Debug)]
+struct ReorderDrag {
+    /// The view being dragged; unique in the stack, so it identifies the
+    /// panel even after the stack is re-ordered under the pointer.
+    view: View,
+    /// Current pointer row.
+    row: u16,
+    /// Insertion target: index of the panel the pointer is over (other than
+    /// the dragged one), or `None` when the pointer is over the dragged panel
+    /// or outside the stack. Computed from the last layout pass, which stays
+    /// valid because a reorder drag never re-flows the stack until release.
+    preview: Option<usize>,
+}
+
 /// Sort mode of the process view, mirroring nmon's t-view sort keys.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcSort {
@@ -388,6 +407,12 @@ pub struct Ui {
     /// The panel boundary under the mouse pointer, for the hover highlight
     /// (issue #22).
     hover: Option<usize>,
+    /// The panel being reordered with the mouse, if any (issue #23).
+    reorder: Option<ReorderDrag>,
+    /// The selected panel, the target of the `[`/`]` keyboard reorder and of
+    /// the selection highlight (issue #23). `None` until `Tab` selects one.
+    /// Tracked by view so re-ordering the stack never invalidates it.
+    active: Option<View>,
     pub sort_mode: ProcSort,
     /// Process view shows command lines (nmon `u` args-only mode).
     pub args_mode: bool,
@@ -449,6 +474,8 @@ impl Ui {
             content_h: 0,
             drag: None,
             hover: None,
+            reorder: None,
+            active: None,
             sort_mode: ProcSort::default(),
             args_mode: false,
             show_help: false,
@@ -575,10 +602,15 @@ impl Ui {
         (0..self.panels.len().saturating_sub(1)).find(|&i| self.boundary_row(i) == Some(row))
     }
 
-    /// Handle one mouse event (issue #22). Returns true when the screen
-    /// changed and the caller should repaint. Mouse capture is best-effort:
-    /// terminals that do not report mouse events simply never call this, and
-    /// every keyboard path keeps working.
+    /// Handle one mouse event (issues #22 and #23). Returns true when the
+    /// screen changed and the caller should repaint. Mouse capture is
+    /// best-effort: terminals that do not report mouse events simply never
+    /// call this, and every keyboard path keeps working.
+    ///
+    /// Two drags share the left button and never overlap: a press on a panel
+    /// **boundary** (the title row of the panel below) resizes the pair, a
+    /// press anywhere **inside a panel body** reorders the stack. Boundaries
+    /// are checked first, so the resize keeps its exact issue #22 behaviour.
     pub fn mouse(&mut self, m: MouseEvent) -> bool {
         // The help screen is modal: while it is up, the stack ignores mouse
         // input entirely.
@@ -586,12 +618,18 @@ impl Ui {
             return false;
         }
         match m.kind {
-            // Motion with no button updates the hover highlight. Some
-            // terminals also report motion during a drag as Moved, so feed
-            // it to the drag instead.
+            // Motion with no button updates the hover highlight, or feeds an
+            // active drag. Some terminals also report motion during a drag as
+            // Moved, so it is routed to whichever drag is in progress.
             MouseEventKind::Moved => {
                 if self.drag.is_some() {
                     return self.drag_to(m.row);
+                }
+                if self.reorder.is_some() {
+                    if let Some(rd) = self.reorder.as_mut() {
+                        rd.row = m.row;
+                    }
+                    return self.update_reorder_preview();
                 }
                 let hover = self.boundary_at(m.row);
                 if hover == self.hover {
@@ -601,20 +639,43 @@ impl Ui {
                 true
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                let Some(i) = self.boundary_at(m.row) else {
-                    return false;
-                };
-                self.drag = Some(Drag {
-                    boundary: i,
-                    start_row: m.row,
-                    start_top: self.panels[i].height,
-                    start_bottom: self.panels[i + 1].height,
-                });
-                self.hover = Some(i);
-                true
+                // Boundary first: resize the pair (#22).
+                if let Some(i) = self.boundary_at(m.row) {
+                    self.drag = Some(Drag {
+                        boundary: i,
+                        start_row: m.row,
+                        start_top: self.panels[i].height,
+                        start_bottom: self.panels[i + 1].height,
+                    });
+                    self.hover = Some(i);
+                    return true;
+                }
+                // Otherwise a press inside a panel body starts a reorder
+                // (#23). The view identifies the panel across the move.
+                if let Some(i) = self.panel_body_at(m.row) {
+                    self.reorder = Some(ReorderDrag {
+                        view: self.panels[i].view,
+                        row: m.row,
+                        preview: None,
+                    });
+                    return true;
+                }
+                false
             }
-            MouseEventKind::Drag(MouseButton::Left) => self.drag_to(m.row),
-            MouseEventKind::Up(MouseButton::Left) => self.drag.take().is_some(),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.drag.is_some() {
+                    return self.drag_to(m.row);
+                }
+                if let Some(rd) = self.reorder.as_mut() {
+                    rd.row = m.row;
+                }
+                self.update_reorder_preview()
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let resized = self.drag.take().is_some();
+                let reordered = self.commit_reorder();
+                resized || reordered
+            }
             _ => false,
         }
     }
@@ -646,6 +707,127 @@ impl Ui {
         }
         self.panels[i].height = new_top;
         self.panels[i + 1].height = new_bottom;
+        true
+    }
+
+    /// Select the next panel in the stack (`Tab`), wrapping around. With no
+    /// selection yet, selects the first panel. Returns whether the selection
+    /// changed and the screen needs a repaint.
+    pub fn select_next(&mut self) -> bool {
+        let n = self.panels.len();
+        if n == 0 {
+            return false;
+        }
+        let cur = self
+            .active
+            .and_then(|v| self.panels.iter().position(|p| p.view == v));
+        let next = match cur {
+            None => 0,
+            Some(i) => (i + 1) % n,
+        };
+        self.active = Some(self.panels[next].view);
+        true
+    }
+
+    /// Select the previous panel in the stack (`Shift+Tab`), wrapping around.
+    pub fn select_prev(&mut self) -> bool {
+        let n = self.panels.len();
+        if n == 0 {
+            return false;
+        }
+        let cur = self
+            .active
+            .and_then(|v| self.panels.iter().position(|p| p.view == v));
+        let next = match cur {
+            None => n - 1,
+            Some(i) => (i + n - 1) % n,
+        };
+        self.active = Some(self.panels[next].view);
+        true
+    }
+
+    /// Move the selected panel one slot up (`up == true`) or down in the
+    /// stack — the keyboard fallback for the mouse reorder (issue #23). No-op
+    /// when nothing is selected, the selected panel is gone, or it is already
+    /// at the edge. Returns whether the stack changed.
+    pub fn move_active(&mut self, up: bool) -> bool {
+        let Some(view) = self.active else {
+            return false;
+        };
+        let Some(i) = self.panels.iter().position(|p| p.view == view) else {
+            // The selected panel was toggled off: drop the stale selection.
+            self.active = None;
+            return false;
+        };
+        if up && i == 0 {
+            return false;
+        }
+        if !up && i + 1 >= self.panels.len() {
+            return false;
+        }
+        let target = if up { i - 1 } else { i + 1 };
+        let panel = self.panels.remove(i);
+        self.panels.insert(target, panel);
+        true
+    }
+
+    /// Index of the panel whose area contains screen row `row`, ignoring the
+    /// title row so a boundary drag is never confused with a panel grab. None
+    /// for the header, footer, clipped panels, and the title row itself.
+    fn panel_body_at(&self, row: u16) -> Option<usize> {
+        self.panels
+            .iter()
+            .position(|p| p.rect.height > 0 && row > p.rect.y && row < p.rect.y + p.rect.height)
+    }
+
+    /// Insertion target for a reorder drag whose pointer is at `row`: the
+    /// index of the panel under the pointer, or `None` when the pointer is
+    /// over the dragged panel or outside the stack. Releasing the drag moves
+    /// the panel to this index, which places it correctly whether it moved up
+    /// or down (removing the dragged panel first shifts the indices).
+    fn reorder_target(&self, row: u16, drag_view: View) -> Option<usize> {
+        let drag_idx = self.panels.iter().position(|p| p.view == drag_view)?;
+        let j = self
+            .panels
+            .iter()
+            .position(|p| p.rect.height > 0 && row >= p.rect.y && row < p.rect.y + p.rect.height)?;
+        if j == drag_idx { None } else { Some(j) }
+    }
+
+    /// Recompute the reorder drag's preview target after a motion event.
+    /// Returns true when the preview changed and the screen needs a repaint.
+    fn update_reorder_preview(&mut self) -> bool {
+        let Some(rd) = self.reorder else {
+            return false;
+        };
+        let target = self.reorder_target(rd.row, rd.view);
+        if target == rd.preview {
+            return false;
+        }
+        if let Some(rd) = self.reorder.as_mut() {
+            rd.preview = target;
+        }
+        true
+    }
+
+    /// Drop the reorder drag, moving the dragged panel to its preview target.
+    /// Returns whether the stack changed.
+    fn commit_reorder(&mut self) -> bool {
+        let Some(rd) = self.reorder.take() else {
+            return false;
+        };
+        let Some(target) = rd.preview else {
+            return false;
+        };
+        let Some(drag_idx) = self.panels.iter().position(|p| p.view == rd.view) else {
+            return false;
+        };
+        if target == drag_idx {
+            return false;
+        }
+        let panel = self.panels.remove(drag_idx);
+        let new_index = target.min(self.panels.len());
+        self.panels.insert(new_index, panel);
         true
     }
 
@@ -742,6 +924,8 @@ impl Ui {
                 self.draw_panel(f, panel.view, panel.rect, snap);
             }
         }
+        self.draw_active_feedback(f);
+        self.draw_reorder_feedback(f);
         self.draw_boundary_feedback(f);
         self.draw_footer(f, footer);
         if self.show_help {
@@ -766,6 +950,55 @@ impl Ui {
             View::Filesystem => self.draw_fs(f, area, snap),
             View::Proc => self.draw_proc(f, area, snap),
             View::Kernel => self.draw_kernel(f, area, snap),
+        }
+    }
+
+    /// Selection highlight for the active panel (issue #23): tint its title
+    /// row so the `[`/`]` keyboard reorder and the mouse grab have an obvious
+    /// target. Drawn before the boundary feedback so a transient hover or
+    /// drag tint takes precedence on a shared row. In `bw` mode the tint is
+    /// stripped with the rest of the colours.
+    fn draw_active_feedback(&self, f: &mut Frame) {
+        let Some(view) = self.active else {
+            return;
+        };
+        let Some(p) = self
+            .panels
+            .iter()
+            .find(|p| p.view == view && p.rect.height > 0)
+        else {
+            return;
+        };
+        let buf = f.buffer_mut();
+        for x in p.rect.left()..p.rect.right() {
+            if let Some(cell) = buf.cell_mut((x, p.rect.y)) {
+                cell.bg = Color::Blue;
+            }
+        }
+    }
+
+    /// Drop-target preview for a reorder drag (issue #23): tint the title row
+    /// of the panel the pointer is over, so the user sees where the dragged
+    /// panel will land before releasing. Only drawn while a reorder drag is
+    /// in progress with a valid target.
+    fn draw_reorder_feedback(&self, f: &mut Frame) {
+        let Some(rd) = self.reorder else {
+            return;
+        };
+        let Some(j) = rd.preview else {
+            return;
+        };
+        let Some(p) = self.panels.get(j) else {
+            return;
+        };
+        if p.rect.height == 0 {
+            return;
+        }
+        let buf = f.buffer_mut();
+        for x in p.rect.left()..p.rect.right() {
+            if let Some(cell) = buf.cell_mut((x, p.rect.y)) {
+                cell.bg = Color::Green;
+            }
         }
     }
 
@@ -867,7 +1100,7 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 36] = [
+        const KEYS: [(&str, &str); 38] = [
             ("c", "toggle the cpu panel"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
             ("l", "long-term 1/5/15 minute cpu averages (cpu panel)"),
@@ -883,8 +1116,10 @@ impl Ui {
             ("k", "toggle the kernel panel"),
             (
                 "mouse",
-                "drag the border row between two panels to resize them",
+                "drag a panel to reorder it; drag a border row to resize",
             ),
+            ("Tab", "select the next panel (Shift+Tab: previous)"),
+            ("[ / ]", "move the selected panel up / down in the stack"),
             ("s", "cycle process sort: nice, cpu, memory, i-o"),
             (
                 "1 3 4 5",
@@ -2524,5 +2759,99 @@ mod tests {
         term.draw(|f| ui.draw(f, &None)).unwrap();
         assert_eq!(ui.panel(View::Mem).unwrap().rect.height, 0);
         assert_eq!(ui.boundary_at(1 + View::Cpu.rows()), None);
+    }
+
+    /// Issue #23: the selection ring walks the stack with Tab / Shift+Tab and
+    /// wraps around in both directions.
+    #[test]
+    fn select_next_and_prev_cycle_the_selection() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        ui.toggle_panel(View::Mhz);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 60)).unwrap();
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+
+        assert_eq!(ui.active, None);
+        assert!(ui.select_next());
+        assert_eq!(ui.active, Some(View::Cpu));
+        assert!(ui.select_next());
+        assert_eq!(ui.active, Some(View::Mem));
+        assert!(ui.select_next());
+        assert_eq!(ui.active, Some(View::Mhz));
+        assert!(ui.select_next()); // wraps to the first
+        assert_eq!(ui.active, Some(View::Cpu));
+        assert!(ui.select_prev()); // wraps back to the last
+        assert_eq!(ui.active, Some(View::Mhz));
+    }
+
+    /// Issue #23: `[` / `]` move the selected panel one slot; the edges and a
+    /// missing selection are no-ops, and a stale selection self-clears.
+    #[test]
+    fn move_active_reorders_the_stack() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        ui.toggle_panel(View::Mhz);
+        assert_eq!(ui.views(), vec![View::Cpu, View::Mem, View::Mhz]);
+
+        ui.active = Some(View::Mhz);
+        assert!(ui.move_active(true));
+        assert_eq!(ui.views(), vec![View::Cpu, View::Mhz, View::Mem]);
+        assert!(ui.move_active(false));
+        assert_eq!(ui.views(), vec![View::Cpu, View::Mem, View::Mhz]);
+
+        // Edges refuse to move.
+        ui.active = Some(View::Cpu);
+        assert!(!ui.move_active(true));
+        ui.active = Some(View::Mhz);
+        assert!(!ui.move_active(false));
+        assert_eq!(ui.views(), vec![View::Cpu, View::Mem, View::Mhz]);
+
+        // No selection is a no-op; a selection whose panel was toggled off
+        // self-clears instead of moving.
+        ui.active = None;
+        assert!(!ui.move_active(true));
+        ui.active = Some(View::Kernel);
+        assert!(!ui.move_active(true));
+        assert_eq!(ui.active, None);
+    }
+
+    /// Issue #23: pressing inside a panel body and dragging over another panel
+    /// reorders the stack on release. The preview tracks the drop target, the
+    /// dragged panel is identified by view across the move, and a press on a
+    /// boundary row still resizes instead of reordering.
+    #[test]
+    fn mouse_reorders_panel_by_body_drag() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        ui.toggle_panel(View::Mhz);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 60)).unwrap();
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+
+        // Cpu rows 1..12 (title 1), Mem 13..34 (title 13), Mhz 35..40 (title 35).
+        // Row 13 is the cpu/memory boundary: a press there must resize, not
+        // reorder.
+        let boundary = 1 + View::Cpu.rows();
+        assert!(ui.mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            boundary
+        )));
+        assert!(ui.drag.is_some());
+        assert!(ui.reorder.is_none());
+        assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 0)));
+        assert!(ui.drag.is_none());
+
+        // Press inside the cpu body and drag over the mhz panel.
+        assert!(ui.mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 5)));
+        assert!(ui.reorder.is_some());
+        assert_eq!(ui.reorder.as_ref().unwrap().view, View::Cpu);
+
+        assert!(ui.mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), 35 + 2)));
+        assert_eq!(ui.reorder.as_ref().unwrap().preview, Some(2));
+        term.draw(|f| ui.draw(f, &None)).unwrap(); // render the drop preview
+
+        // Release drops cpu at mhz's index: [Mem, Mhz, Cpu].
+        assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 35 + 2)));
+        assert!(ui.reorder.is_none());
+        assert_eq!(ui.views(), vec![View::Mem, View::Mhz, View::Cpu]);
     }
 }

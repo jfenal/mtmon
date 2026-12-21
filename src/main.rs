@@ -133,6 +133,11 @@ panels (nmon-style stack; keys toggle panels on and off):
   j      filesystems  p / t    processes  k      kernel
   g      pixel graphics (kitty protocol)
 
+panel stack:
+  Tab    select the next panel (Shift+Tab: previous)
+  [ ]    move the selected panel up / down in the stack
+  mouse  drag a panel to reorder it; drag a border row to resize
+
 cpu view:
   C      wide view: one bar per core, all cores on screen
   l      long-term 1/5/15 minute averages
@@ -387,6 +392,30 @@ fn run(
                 KeyCode::Char('j') => ui.toggle_panel(ui::View::Filesystem),
                 KeyCode::Char('p') | KeyCode::Char('t') => ui.toggle_panel(ui::View::Proc),
                 KeyCode::Char('k') => ui.toggle_panel(ui::View::Kernel),
+                // Panel selection and keyboard reorder (issue #23): Tab walks
+                // the selection ring, `[`/`]` move the selected panel. The
+                // mouse reorder drags a panel body; these are the fallback for
+                // terminals without mouse reporting.
+                KeyCode::Tab => {
+                    if ui.select_next() {
+                        force = true;
+                    }
+                }
+                KeyCode::BackTab => {
+                    if ui.select_prev() {
+                        force = true;
+                    }
+                }
+                KeyCode::Char('[') => {
+                    if ui.move_active(true) {
+                        force = true;
+                    }
+                }
+                KeyCode::Char(']') => {
+                    if ui.move_active(false) {
+                        force = true;
+                    }
+                }
                 // digits are panel-local actions, never panel toggles;
                 // with the process panel in the stack they are nmon's sort
                 // keys
