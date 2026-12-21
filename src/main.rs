@@ -605,7 +605,7 @@ fn cpu_graph_pixels(hist: &[u64], at: Rect) -> Vec<u8> {
             buf[off] = r;
             buf[off + 1] = g;
             buf[off + 2] = b;
-            buf[off + 3] = u8::from(row < filled as usize);
+            buf[off + 3] = if row < filled as usize { 255 } else { 0 };
         }
     }
     buf
@@ -630,4 +630,54 @@ fn heat(t: f64) -> (u8, u8, u8) {
         }
     }
     STOPS[3].1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha_at(buf: &[u8], w: usize, x: usize, y: usize) -> u8 {
+        buf[(y * w + x) * 4 + 3]
+    }
+
+    #[test]
+    fn filled_rows_are_opaque_empty_rows_transparent() {
+        // 3 columns x 4 rows: 100%, 50%, 0% utilization.
+        let buf = cpu_graph_pixels(&[100, 50, 0], Rect::new(0, 0, 3, 4));
+        assert_eq!(buf.len(), 3 * 4 * 4);
+        for y in 0..4 {
+            assert_eq!(alpha_at(&buf, 3, 0, y), 255, "100% column must be opaque");
+        }
+        // 50% of 4 rows fills rows 0 and 1 (counted from the bottom).
+        for row in 0..2 {
+            let y = 4 - 1 - row;
+            assert_eq!(alpha_at(&buf, 3, 1, y), 255, "filled row {row} must be opaque");
+        }
+        for row in 2..4 {
+            let y = 4 - 1 - row;
+            assert_eq!(alpha_at(&buf, 3, 1, y), 0, "empty row {row} must be transparent");
+        }
+        for y in 0..4 {
+            assert_eq!(alpha_at(&buf, 3, 2, y), 0, "0% column must be transparent");
+        }
+    }
+
+    #[test]
+    fn empty_history_and_zero_area_yield_transparent_buffer() {
+        let buf = cpu_graph_pixels(&[], Rect::new(0, 0, 4, 4));
+        assert!(buf.iter().all(|&b| b == 0));
+        let buf = cpu_graph_pixels(&[50], Rect::new(0, 0, 0, 4));
+        assert!(buf.is_empty());
+        let buf = cpu_graph_pixels(&[50], Rect::new(0, 0, 4, 0));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn heat_clamps_and_hits_endpoints() {
+        assert_eq!(heat(0.0), (45, 50, 70));
+        assert_eq!(heat(1.0), (235, 75, 55));
+        assert_eq!(heat(-1.0), heat(0.0));
+        assert_eq!(heat(2.0), heat(1.0));
+        assert_eq!(heat(0.5), (60, 180, 90));
+    }
 }
