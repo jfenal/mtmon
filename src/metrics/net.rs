@@ -76,6 +76,10 @@ pub fn read() -> Vec<(String, NetCounters)> {
     parse(&text)
 }
 
+/// Parse /proc/net/dev (skipping its two header lines). Column positions
+/// after the interface name (whitespace-split, netdev(7)): receive
+/// [0]=bytes [2]=errs [3]=drop [4]=fifo [5]=frame; transmit [8]=bytes
+/// [10]=errs [11]=drop [12]=fifo [13]=colls [14]=carrier.
 pub fn parse(text: &str) -> Vec<(String, NetCounters)> {
     text.lines()
         .skip(2)

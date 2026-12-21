@@ -21,6 +21,30 @@ use ratatui::{
 use ratatui_graphics::Graphics;
 use ui::Ui;
 
+/// Default snapshot count when `-c` is given without an explicit count
+/// (nmon-compatible default, also documented in --help).
+const DEFAULT_CAPTURE_COUNT: u64 = 288;
+/// Sample interval bounds in milliseconds; matches the 0.2-10 s range in --help.
+const MIN_INTERVAL_MS: u64 = 200;
+const MAX_INTERVAL_MS: u64 = 10_000;
+/// Auto-cycle period used when `v` enables cycling without `--cycle`.
+const DEFAULT_CYCLE_MS: u64 = 60_000;
+/// Input poll timeout in the run loop; keeps keys/mouse/resize responsive
+/// between sampling ticks without busy-waiting.
+const EVENT_POLL_MS: u64 = 50;
+
+/// Parse a seconds-valued CLI argument, exiting with a usage error on
+/// non-numeric input (the interval is range-clamped by the caller).
+fn parse_interval_arg(v: &str, flag: &str) -> u64 {
+    match v.parse::<f64>() {
+        Ok(secs) => (secs * 1000.0) as u64,
+        Err(_) => {
+            eprintln!("mtmon: {flag} requires a number of seconds");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     panic::set_hook(Box::new(|info| {
         let _ = disable_raw_mode();
@@ -42,61 +66,74 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-i" | "--interval" => {
-                let v = args.next().unwrap_or_else(|| {
+                let Some(v) = args.next() else {
                     eprintln!("mtmon: --interval requires a value in seconds");
                     std::process::exit(2);
-                });
-                interval_ms = (v.parse::<f64>().unwrap_or(1.0) * 1000.0) as u64;
+                };
+                interval_ms = parse_interval_arg(&v, "--interval");
             }
             "-s" => {
-                let v = args.next().unwrap_or_else(|| {
+                let Some(v) = args.next() else {
                     eprintln!("mtmon: -s requires a value in seconds");
                     std::process::exit(2);
-                });
-                interval_ms = (v.parse::<f64>().unwrap_or(1.0) * 1000.0) as u64;
+                };
+                interval_ms = parse_interval_arg(&v, "-s");
             }
             "-c" => {
                 let next = args.next();
                 match next {
-                    None => capture_count = 288,
+                    None => capture_count = DEFAULT_CAPTURE_COUNT,
                     Some(v) => {
                         if v.chars().all(|c| c.is_ascii_digit()) && !v.is_empty() {
-                            capture_count = v.parse().unwrap_or(288);
+                            capture_count = match v.parse() {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    eprintln!("mtmon: capture count '{v}' is too large");
+                                    std::process::exit(2);
+                                }
+                            };
                         } else {
                             capture_file = Some(v);
-                            capture_count = 288;
+                            capture_count = DEFAULT_CAPTURE_COUNT;
                         }
                     }
                 }
             }
             "-m" => {
-                capture_dir = Some(args.next().unwrap_or_else(|| {
+                let Some(v) = args.next() else {
                     eprintln!("mtmon: -m requires a directory");
                     std::process::exit(2);
-                }));
+                };
+                capture_dir = Some(v);
             }
             "--view" => {
-                let v = args.next().unwrap_or_else(|| {
+                let Some(v) = args.next() else {
                     eprintln!("mtmon: --view requires a view name");
                     std::process::exit(2);
-                });
-                start_view = ui::View::from_name(&v).unwrap_or_else(|| {
-                    eprintln!(
-                        "mtmon: unknown view '{v}' (valid: cpu, mem, mhz, net, nfs, disk, \
-                         diskmap, diskgroups, filesystem, proc, kernel)"
-                    );
-                    std::process::exit(2);
-                });
+                };
+                start_view = match ui::View::from_name(&v) {
+                    Some(view) => view,
+                    None => {
+                        eprintln!(
+                            "mtmon: unknown view '{v}' (valid: cpu, mem, mhz, net, nfs, disk, \
+                             diskmap, diskgroups, filesystem, proc, kernel)"
+                        );
+                        std::process::exit(2);
+                    }
+                };
             }
             "--cycle" => {
-                let v = args.next().unwrap_or_else(|| {
+                let Some(v) = args.next() else {
                     eprintln!("mtmon: --cycle requires a value in seconds");
                     std::process::exit(2);
-                });
-                let secs: f64 = v.parse().unwrap_or_else(|_| {
-                    eprintln!("mtmon: --cycle requires a number of seconds");
-                    std::process::exit(2);
-                });
+                };
+                let secs: f64 = match v.parse() {
+                    Ok(secs) => secs,
+                    Err(_) => {
+                        eprintln!("mtmon: --cycle requires a number of seconds");
+                        std::process::exit(2);
+                    }
+                };
                 if secs.is_nan() || secs < 1.0 {
                     eprintln!("mtmon: --cycle must be at least 1 second");
                     std::process::exit(2);
@@ -106,17 +143,20 @@ fn main() {
             "--headless" => headless = true,
             "--graphics" => graphics = true,
             "-g" => {
-                let v = args.next().unwrap_or_else(|| {
+                let Some(v) = args.next() else {
                     eprintln!("mtmon: -g requires a value: 'auto' or a group file");
                     std::process::exit(2);
-                });
+                };
                 if v == "auto" {
                     disk_groups_auto = true;
                 } else {
-                    let text = std::fs::read_to_string(&v).unwrap_or_else(|e| {
-                        eprintln!("mtmon: cannot read disk group file '{v}': {e}");
-                        std::process::exit(2);
-                    });
+                    let text = match std::fs::read_to_string(&v) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            eprintln!("mtmon: cannot read disk group file '{v}': {e}");
+                            std::process::exit(2);
+                        }
+                    };
                     disk_groups = metrics::disk::parse_group_file(&text);
                 }
             }
@@ -124,7 +164,7 @@ fn main() {
                 print!(
                     "mtmon 0.1.0 - Modern Terminal Monitor
 
--i, --interval <secs>   sample interval in seconds (default 1, range 0.2-10)
+-i, --interval <secs>   sample interval in seconds (default 1, range {}-{})
 
 panels (nmon-style stack; keys toggle panels on and off):
   c      cpu          m      memory       M      mhz (per core)
@@ -161,7 +201,7 @@ quality of life:
   space   refresh the screen now
   0       reset the peak values
   v       toggle auto cycling: solo each panel in turn
-          (period: --cycle, default 60s)
+          (period: --cycle, default {}s)
 
 other:
   --graphics         start with pixel graphics when supported
@@ -176,11 +216,14 @@ other:
 capture (nmon-compatible):
   -c [file|count]       record CSV; -c <file> names the output file,
                         -c <count> sets snapshot count, -c alone uses both
-                        defaults (default count 288)
+                        defaults (default count {DEFAULT_CAPTURE_COUNT})
   -s <secs>             capture interval in seconds (nmon semantics)
   -m <dir>              output directory for auto-named capture files
   --headless            run capture without the live UI
-"
+",
+                    MIN_INTERVAL_MS as f64 / 1000.0,
+                    MAX_INTERVAL_MS / 1000,
+                    DEFAULT_CYCLE_MS / 1000
                 );
                 return;
             }
@@ -190,11 +233,11 @@ capture (nmon-compatible):
             }
         }
     }
-    interval_ms = interval_ms.clamp(200, 10_000);
+    interval_ms = interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
 
     let capturing = capture_count > 0 || capture_file.is_some() || capture_dir.is_some();
     let count = if capture_count == 0 {
-        288
+        DEFAULT_CAPTURE_COUNT
     } else {
         capture_count
     };
@@ -327,7 +370,7 @@ fn run(
     let mut force = false;
     // Auto view cycling: `--cycle` starts it enabled; `v` toggles it with a
     // 60 s default period when the flag was not given.
-    let cycle_period_ms = opts.cycle_ms.unwrap_or(60_000);
+    let cycle_period_ms = opts.cycle_ms.unwrap_or(DEFAULT_CYCLE_MS);
     let mut cycling = opts.cycle_ms.is_some();
     let mut next_cycle_at =
         cycling.then(|| Instant::now() + Duration::from_millis(cycle_period_ms));
@@ -338,7 +381,7 @@ fn run(
         // need an immediate redraw, so the screen is not left stale until
         // the next sampling tick.
         let mut key = None;
-        if event::poll(Duration::from_millis(50))? {
+        if event::poll(Duration::from_millis(EVENT_POLL_MS))? {
             match event::read()? {
                 Event::Key(k) => key = Some(k),
                 Event::Resize(_, _) => force = true,
@@ -517,7 +560,8 @@ fn run(
         // last one in the stack. Tracking the stack's tail instead of a
         // separate index means a manual toggle moves the walk along with it.
         // While the help screen is up, the cycle stays paused and does not go
-        // overdue.
+        // overdue. The stack is never empty after `Ui::new`, so the `Cpu`
+        // fallback below is purely defensive.
         if cycling {
             if ui.show_help {
                 next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
@@ -576,7 +620,7 @@ fn run(
 fn bump_interval(interval: &AtomicU64, factor: f64) {
     let cur = interval.load(Ordering::Relaxed) as f64;
     interval.store(
-        ((cur * factor) as u64).clamp(200, 10_000),
+        ((cur * factor) as u64).clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS),
         Ordering::Relaxed,
     );
 }

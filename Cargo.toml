@@ -5,6 +5,14 @@ edition = "2024"
 description = "Modern Terminal Monitor"
 license = "MIT"
 
+# Lint policy: warnings are errors, mirroring the CI `cargo clippy -D warnings`
+# gate so a plain `cargo build`/`cargo test` also fails on new warnings.
+# Package-level (not workspace) so the ratatui-graphics submodule stays
+# standalone and inherits nothing.
+[lints.rust]
+warnings = "deny"
+unused = "deny"
+
 [dependencies]
 libc = "0.2"
 ratatui = "0.29"

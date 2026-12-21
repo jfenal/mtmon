@@ -120,6 +120,8 @@ impl Capture {
     }
 }
 
+/// Seconds since boot; 0.0 when /proc/uptime is unreadable. Only used as
+/// capture-file metadata, so the best-effort fallback is acceptable.
 fn read_uptime() -> f64 {
     std::fs::read_to_string("/proc/uptime")
         .ok()

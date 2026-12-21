@@ -102,20 +102,24 @@ fn statfs_stats(mount: &str) -> (u64, u64, u64, u64, u64) {
     let Ok(c_mount) = CString::new(mount) else {
         return (0, 0, 0, 0, 0);
     };
-    // statfs only reads the path; the kernel fills the buffer before we
-    // read any field.
+    // SAFETY: zero-initializing the plain-old-data `libc::statfs` (all
+    // integer fields) yields a valid instance for the kernel to fill in.
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_mount` is a NUL-terminated `CString` that outlives this
+    // call and `buf` is initialized and writable; statfs only reads the
+    // path and fills the buffer before we touch any field.
     if unsafe { libc::statfs(c_mount.as_ptr(), &mut buf) } != 0 {
         return (0, 0, 0, 0, 0);
     }
-    // Block counts are in f_frsize units; fall back to f_bsize, then 4 KiB
-    // (nmon and df make the same assumption).
+    // Block counts are in f_frsize units; fall back to f_bsize, then the
+    // 4 KiB default (nmon and df make the same assumption).
+    const FALLBACK_BLOCK_SIZE: u64 = 4096;
     let bs = if buf.f_frsize > 0 {
         buf.f_frsize as u64
     } else if buf.f_bsize > 0 {
         buf.f_bsize as u64
     } else {
-        4096
+        FALLBACK_BLOCK_SIZE
     };
     let size = (buf.f_blocks as u64).saturating_mul(bs);
     let free = (buf.f_bfree as u64).saturating_mul(bs);

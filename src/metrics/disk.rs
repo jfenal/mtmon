@@ -34,6 +34,10 @@ pub fn read() -> Vec<(String, DiskCounters)> {
     parse(&text)
 }
 
+/// Parse /proc/diskstats. Column positions (whitespace-split, diskstats(5)):
+/// [2]=name, [3]=reads, [5]=sectors read, [6]=ms reading, [7]=writes,
+/// [9]=sectors written, [10]=ms writing, [11]=in-flight, [12]=ms doing io,
+/// [13]=weighted ms (kernels >= 4.18). Thirteen fields reach busy_ms.
 pub fn parse(text: &str) -> Vec<(String, DiskCounters)> {
     text.lines()
         .filter_map(|l| {
