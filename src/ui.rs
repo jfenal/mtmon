@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Sparkline},
+    widgets::{Block, Borders, Clear, Paragraph, Sparkline},
 };
 
 use crate::metrics::{Snapshot, cpu, disk, net, nfs};
@@ -1294,6 +1294,12 @@ impl Ui {
             " mtmon help ".to_string()
         };
         let block = panel(title, self.no_box);
+        // The modal is drawn over the stack, and ratatui does not clear cells
+        // between widgets — so without this the panel behind shows through
+        // every gap between help lines. Most visibly on the cpu panel, whose
+        // core bars are the densest fill in the app. Reset to the terminal
+        // default rather than a fixed colour so light themes still read.
+        f.render_widget(Clear, area);
         f.render_widget(block, area);
 
         let lines: Vec<Line> = KEYS
@@ -3118,5 +3124,99 @@ mod tests {
         assert_eq!(ui.graph_rect.x, cpu.x + 1);
         assert_eq!(ui.graph_rect.width, cpu.width - 2);
         assert_ne!(ui.graph_rect.x, old_x);
+    }
+
+    /// The help modal must be opaque. ratatui does not clear cells between
+    /// widgets, so an unpainted modal interior lets the panel behind bleed
+    /// through every gap between help lines. The cpu panel's core bars are the
+    /// densest fill in the app, which makes them the worst case.
+    #[test]
+    fn help_modal_is_opaque_over_the_cpu_panel() {
+        // A snapshot with sixteen busy cores so the cpu panel paints a wall of
+        // green bars across the rows the modal covers.
+        let snap = Some(Snapshot {
+            cpu: cpu::CpuSample {
+                per_core: vec![10.0; 16],
+                ..Default::default()
+            },
+            mem: Default::default(),
+            vmstat: Default::default(),
+            freqs: vec![],
+            net: vec![],
+            disk: vec![],
+            fs: vec![],
+            procs: vec![],
+            uptime_secs: 0.0,
+            load: [0.0; 3],
+            kernel: Default::default(),
+            nfs: Default::default(),
+            tcpudp: Default::default(),
+            sockstat: Default::default(),
+        });
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.solo(View::Cpu);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 60)).unwrap();
+
+        let green_count = |t: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            let buf = t.backend().buffer();
+            let area = *buf.area();
+            (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| buf[(x, y)].fg == Color::Green)
+                .count()
+        };
+
+        // Baseline: the core bars are there to bleed through.
+        term.draw(|f| ui.draw(f, &snap)).unwrap();
+        assert!(green_count(&term) > 0, "expected green core bars");
+
+        // Open help and redraw over the same panel.
+        ui.show_help = true;
+        term.draw(|f| ui.draw(f, &snap)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let area = *buf.area();
+
+        // Locate the modal by its title row, then walk that row for the corner
+        // borders so the interior bounds do not depend on the KEYS length or
+        // the terminal width.
+        let needle = "mtmon help";
+        let title_y = (0..area.height)
+            .find(|&y| {
+                (0..area.width.saturating_sub(needle.len() as u16)).any(|x| {
+                    needle
+                        .chars()
+                        .enumerate()
+                        .all(|(i, c)| buf[(x + i as u16, y)].symbol() == c.to_string())
+                })
+            })
+            .expect("help title row");
+        let left = (0..area.width)
+            .find(|&x| buf[(x, title_y)].symbol() == "┌")
+            .expect("modal left border");
+        let right = (0..area.width)
+            .rev()
+            .find(|&x| buf[(x, title_y)].symbol() == "┐")
+            .expect("modal right border");
+
+        // Nothing inside the modal may keep the cpu panel's green fill.
+        let mut bleed = 0;
+        for y in (title_y + 1)..(title_y + 1 + ui.help_rows as u16) {
+            for x in (left + 1)..right {
+                if buf[(x, y)].fg == Color::Green {
+                    bleed += 1;
+                }
+            }
+        }
+        assert_eq!(
+            bleed, 0,
+            "{bleed} cells of the panel behind bled through the help modal"
+        );
+
+        // The bars are still present outside the modal, so the test is not
+        // passing merely because the panel stopped drawing.
+        assert!(
+            green_count(&term) > 0,
+            "core bars vanished outside the modal"
+        );
     }
 }
