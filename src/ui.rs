@@ -95,12 +95,55 @@ impl View {
         Self::ALL[(i + 1) % Self::ALL.len()]
     }
 
-    /// Fixed height the panel stack reserves for this view, in rows (title
-    /// and borders included), measured from what each panel actually draws:
-    /// Cpu = 7-row head + a 3-core window; Mem = 20 content rows + borders;
-    /// Net = 12 fixed rows + the error table this host fills (5). Issue #20
-    /// derives content-aware defaults; a lone panel ignores this and takes
-    /// the whole content area instead.
+    /// Fixed height the panel stack reserves for this view, in rows (title and
+    /// borders included). A lone panel ignores this and takes the whole content
+    /// area instead (issue #19).
+    ///
+    /// # Content-size audit (issue #20)
+    ///
+    /// Every panel was soloed on a 100x60 terminal and its intrinsic content
+    /// size measured (reference host: 16 cores, 3 disks, 2 NICs, NFS inactive).
+    /// Three content shapes drive the reservations:
+    ///
+    /// * **list** — draws one row per item (core, interface, disk, mount,
+    ///   process) and truncates gracefully with a `+N more` marker when the
+    ///   window is short, so the reservation is a compact default and the
+    ///   content adapts: Cpu, Mhz, Net, Disk, Filesystem, Proc.
+    /// * **fixed** — draws a bounded block of rows; the reservation matches the
+    ///   content exactly so no blank rows appear: Mem, Diskmap.
+    /// * **host-dependent** — content height varies with what the host reports;
+    ///   the reservation is a middle ground and the panel is flagged for the
+    ///   future auto-layout mode: Nfs, DiskGroups, Kernel.
+    ///
+    /// | panel    | rows | shape          | measured intrinsic (solo)              | widest |
+    /// |----------|------|----------------|----------------------------------------|--------|
+    /// | Cpu      |   12 | list           | 7-row head + core list (25 @ 16 cores) |     99 |
+    /// | Mem      |   22 | fixed          | ~20 content rows + borders (exact)     |     99 |
+    /// | Mhz      |    6 | list           | one row per core (18 @ 16 cores)       |     97 |
+    /// | Net      |   21 | list           | per-NIC table, fills the window        |     81 |
+    /// | Nfs      |    8 | host-dependent | 4 inactive / ~27 active (22 counters)  |     56 |
+    /// | Disk     |   10 | list           | per-disk rows, fills the window        |     75 |
+    /// | Diskmap  |    5 | fixed          | 5 (exact)                              |     78 |
+    /// | DiskGrp  |    6 | host-dependent | 4 unconfigured / grows per group       |     52 |
+    /// | Filesys  |    8 | list           | mount list (15 on this host)           |     99 |
+    /// | Proc     |   10 | list           | process list, fills the window         |     98 |
+    /// | Kernel   |   10 | host-dependent | no true intrinsic (see flag below)     |     28 |
+    ///
+    /// "widest" is content columns. Panels truncate long lines rather than
+    /// wrap, so a single height works across terminal widths — no panel needs
+    /// width-dependent rows.
+    ///
+    /// # Flags for auto-layout
+    ///
+    /// * **Nfs** and **DiskGroups** are much shorter than allocated on typical
+    ///   hosts (NFS inactive -> 2 content rows in an 8-row box; no disk groups
+    ///   -> 2 rows in a 6-row box). They render blank rows and are candidates
+    ///   for shrinking or merging.
+    /// * **Kernel** has no fixed intrinsic height: its stats body is `Min(0)`
+    ///   (variable) above two `Length(3)` sparkline footers, so it leaves a
+    ///   blank gap when given extra rows and clips its stats when short. A
+    ///   fixed `Length(13)` stats body would give it a true ~19-row intrinsic
+    ///   height; until then its 10-row reservation is a compromise.
     pub fn rows(&self) -> u16 {
         match self {
             View::Cpu => 12,
@@ -2137,6 +2180,46 @@ mod tests {
         // ...and a fresh panel starts at its measured default.
         ui.solo(View::Cpu);
         assert_eq!(ui.panel(View::Cpu).unwrap().height, View::Cpu.rows());
+    }
+
+    /// The issue #20 audit's default reservations, verbatim. This table is the
+    /// contract documented on [`View::rows`]; change a default and you must
+    /// update both it and this test together.
+    #[test]
+    fn default_panel_heights_match_audit() {
+        let expected = [
+            (View::Cpu, 12),
+            (View::Mem, 22),
+            (View::Mhz, 6),
+            (View::Net, 21),
+            (View::Nfs, 8),
+            (View::Disk, 10),
+            (View::Diskmap, 5),
+            (View::DiskGroups, 6),
+            (View::Filesystem, 8),
+            (View::Proc, 10),
+            (View::Kernel, 10),
+        ];
+        for (view, rows) in expected {
+            assert_eq!(
+                view.rows(),
+                rows,
+                "{:?} default height drifted from the #20 audit",
+                view
+            );
+        }
+    }
+
+    /// No panel reserves fewer rows than a title + one content row + border
+    /// (4), nor more than a large slice of a full screen (36); a stack of the
+    /// reserved heights has to fit a typical window.
+    #[test]
+    fn default_panel_heights_are_sane() {
+        for view in View::ALL {
+            let r = view.rows();
+            assert!(r >= 4, "{:?} reserves too few rows ({r})", view);
+            assert!(r <= 36, "{:?} reserves too many rows ({r})", view);
+        }
     }
 
     /// A resize re-clips the stack: clipped panels come back as rows become
