@@ -298,6 +298,7 @@ first, and then landed in mtmon by advancing the submodule pointer.
   nmon established and stands on its work.
 - **[maki](https://github.com/jfenal/maki)** — the CLI coding agent used to build
   mtmon.
+- **Model** — mtmon was written with maki driven by a Qwen3-35B-A3B model.
 - **Strata** — credit for Strata's contribution is still to be written up; this
   section will be updated when that lands.
 
