@@ -162,17 +162,13 @@ impl View {
     }
 }
 
-/// How the enabled panels are arranged on screen. The vertical stack is the
-/// only layout today — nmon's single column of full-width panels; column
-/// layouts land with the multi-column support, at which point the same
-/// panel objects get placed by a different policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PanelLayout {
-    /// One column: panels stack top to bottom, each at its reserved height,
-    /// clipped at the bottom edge.
-    #[default]
-    Stack,
-}
+/// Narrowest a single column may be squeezed to before the layout drops a
+/// column (issue #21). Below this the panels' tables clip badly, so a terminal
+/// too narrow to fit the requested columns renders fewer of them.
+const MIN_COL_W: u16 = 60;
+
+/// Most columns the panel stack can be split into (issue #21).
+const MAX_COLUMNS: usize = 3;
 
 /// One panel instance in the layout: the view it draws, the rows it
 /// reserves, where the last layout pass put it, and where its content is
@@ -195,6 +191,11 @@ pub struct Panel {
     /// First visible content row. Only scrollable panels use it; the draw
     /// clamps it against the content on every frame.
     pub scroll: usize,
+    /// Which column of a multi-column layout this panel sits in (issue #21).
+    /// Always 0 while the stack is single-column. The layout clamps it to the
+    /// columns that actually fit, so a panel parked past the last rendered
+    /// column stacks into that column instead of disappearing.
+    pub column: usize,
 }
 
 impl Panel {
@@ -205,6 +206,7 @@ impl Panel {
             height: view.rows(),
             rect: Rect::default(),
             scroll: 0,
+            column: 0,
         }
     }
 }
@@ -397,8 +399,11 @@ pub struct Ui {
     /// keys (`c m M n N d o G j p t k`) toggle panels; `--view` and the
     /// auto-cycle solo one panel at a time.
     pub panels: Vec<Panel>,
-    /// How the panels are arranged on screen (see [`PanelLayout`]).
-    pub layout: PanelLayout,
+    /// How many columns the panel stack is split into (issue #21). 1 is the
+    /// single-column nmon layout; 2/3 split the width into equal columns. The
+    /// effective count is clamped by the panel count and the terminal width,
+    /// so narrow terminals fall back to one column.
+    pub columns: usize,
     /// Height of the content area in the last draw: the upper bound a mouse
     /// drag can resize a panel to (issue #22).
     content_h: u16,
@@ -470,7 +475,7 @@ impl Ui {
             .unwrap_or_else(|_| "unknown".to_string());
         Self {
             panels: vec![Panel::new(View::Cpu)],
-            layout: PanelLayout::default(),
+            columns: 1,
             content_h: 0,
             drag: None,
             hover: None,
@@ -542,10 +547,13 @@ impl Ui {
     /// keeps its reserved height and scroll; a new one starts at its
     /// measured default height.
     pub fn solo(&mut self, view: View) {
-        let panel = match self.panels.iter().position(|p| p.view == view) {
+        let mut panel = match self.panels.iter().position(|p| p.view == view) {
             Some(i) => self.panels.remove(i),
             None => Panel::new(view),
         };
+        // Soloed panels are the only panel, which fills the content area;
+        // park it in column 0 so a later re-stack starts clean.
+        panel.column = 0;
         self.panels = vec![panel];
     }
 
@@ -771,6 +779,58 @@ impl Ui {
         true
     }
 
+    /// Move the selected panel one column left or right (issue #21). No-op if
+    /// no panel is selected, the panel is gone, or it is already at the edge
+    /// of the requested column count. The draw clamps columns to what fits the
+    /// width, so a panel moved past a narrow terminal's columns still renders
+    /// in the last visible one. Returns whether the stack changed.
+    pub fn move_active_column(&mut self, right: bool) -> bool {
+        let Some(view) = self.active else {
+            return false;
+        };
+        let Some(panel) = self.panels.iter_mut().find(|p| p.view == view) else {
+            // The selected panel was toggled off: drop the stale selection.
+            self.active = None;
+            return false;
+        };
+        let last = self.columns.saturating_sub(1);
+        if right {
+            if panel.column >= last {
+                return false;
+            }
+            panel.column += 1;
+        } else if panel.column == 0 {
+            return false;
+        } else {
+            panel.column -= 1;
+        }
+        true
+    }
+
+    /// Cycle the requested column count 1 -> 2 -> 3 -> 1 (issue #21) and
+    /// re-split the stack evenly across the new count, so `|` always does
+    /// something visible. Stack order is preserved and the earlier columns
+    /// take the extra panels when the count does not divide evenly. The draw
+    /// clamps the result to the columns the terminal width and the panel count
+    /// allow, so on a narrow screen the panels simply stack as before.
+    /// Ctrl+Left/Right fine-tunes which column a panel sits in afterwards.
+    pub fn cycle_columns(&mut self) -> bool {
+        self.columns = if self.columns >= MAX_COLUMNS {
+            1
+        } else {
+            self.columns + 1
+        };
+        // Re-split even: without this every panel would still be parked in
+        // column 0 and the split would look like a no-op until a panel was
+        // moved by hand.
+        let cols = self.columns;
+        let n = self.panels.len();
+        for (i, p) in self.panels.iter_mut().enumerate() {
+            p.column = if cols > 1 && n > 0 { i * cols / n } else { 0 };
+        }
+        true
+    }
+
     /// Index of the panel whose area contains screen row `row`, ignoring the
     /// title row so a boundary drag is never confused with a panel grab. None
     /// for the header, footer, clipped panels, and the title row itself.
@@ -871,6 +931,40 @@ impl Ui {
         push(&mut self.hist_fork, s.kernel.forks_per_sec as u64);
     }
 
+    /// Lay out `idxs` (panel indexes, in stack order) as a vertical stack in
+    /// `area`: each panel takes its reserved height, clipped at the bottom
+    /// edge. When `fill` is set the panel takes the whole area instead (the
+    /// lone-panel case). Returns how many panels fell off the bottom.
+    fn layout_stack(&mut self, idxs: &[usize], area: Rect, fill: bool) -> usize {
+        let mut hidden = 0usize;
+        let mut used = 0u16;
+        let mut y = area.y;
+        for &i in idxs {
+            let h = if fill {
+                area.height
+            } else {
+                self.panels[i].height
+            };
+            if !fill && used + h > area.height {
+                self.panels[i].rect = Rect::default();
+                hidden += 1;
+                continue;
+            }
+            self.panels[i].rect = Rect::new(area.x, y, area.width, h);
+            used += h;
+            y += h;
+        }
+        hidden
+    }
+
+    /// The number of columns to actually render: the requested count clamped
+    /// by the panel count (so no column is left empty) and by the terminal
+    /// width, so a column is never narrower than [`MIN_COL_W`]. Issue #21.
+    fn effective_columns(&self, width: u16) -> usize {
+        let by_width = ((width / MIN_COL_W) as usize).max(1);
+        self.columns.min(self.panels.len()).min(by_width).max(1)
+    }
+
     pub fn draw(&mut self, f: &mut Frame, snap: &Option<Snapshot>) {
         let [header, content, footer] = Layout::vertical([
             Constraint::Length(1),
@@ -880,10 +974,10 @@ impl Ui {
         .areas(f.area());
         self.content_h = content.height;
         // Panel stack, nmon style: every enabled panel takes its reserved
-        // height in stack order; panels past the bottom edge are clipped and
-        // counted so the header can flag them. A lone panel takes the whole
-        // content area, so the startup screen and --view/--cycle output look
-        // exactly like the old single view.
+        // height in stack order; panels past the bottom edge of their column
+        // are clipped and counted so the header can flag them. A lone panel
+        // takes the whole content area, so the startup screen and --view/
+        // --cycle output look exactly like the old single view.
         //
         // Issue #19: heights are fixed reservations. A resize re-clips the
         // stack — panels appear or disappear as rows become available — but
@@ -892,32 +986,44 @@ impl Ui {
         // nmon clips everything below the first panel that does not fit;
         // mtmon skips that panel and keeps drawing shorter ones that still
         // fit (documented divergence).
+        //
+        // Issue #21: with more than one column requested and the width to
+        // spare, the stack splits into equal-width columns and each column
+        // stacks its own panels vertically.
+        //
+        // Reset the pixel-graph anchor every frame: draw_cpu re-anchors it if
+        // the CPU panel is drawn, so a moved or clipped CPU panel can never
+        // leave the overlay stranded on the old rect.
+        self.graph_rect = Rect::default();
         let mut hidden = 0usize;
-        let mut used = 0u16;
-        let mut y = content.y;
-        let lone = self.panels.len() == 1;
-        for i in 0..self.panels.len() {
-            let h = if lone {
-                content.height
+        if self.panels.len() == 1 {
+            self.layout_stack(&[0], content, true);
+        } else {
+            let cols = self.effective_columns(content.width);
+            if cols <= 1 {
+                let idxs: Vec<usize> = (0..self.panels.len()).collect();
+                hidden = self.layout_stack(&idxs, content, false);
             } else {
-                self.panels[i].height
-            };
-            if !lone && used + h > content.height {
-                self.panels[i].rect = Rect::default();
-                hidden += 1;
-                continue;
+                let col_w = content.width / cols as u16;
+                for c in 0..cols {
+                    let x = content.x + c as u16 * col_w;
+                    // The last column absorbs the rounding remainder.
+                    let w = if c + 1 == cols {
+                        content.x + content.width - x
+                    } else {
+                        col_w
+                    };
+                    let area = Rect::new(x, content.y, w, content.height);
+                    // Panels parked past the last rendered column stack into
+                    // it instead of vanishing on a narrow terminal.
+                    let idxs: Vec<usize> = (0..self.panels.len())
+                        .filter(|&i| self.panels[i].column.min(cols - 1) == c)
+                        .collect();
+                    hidden += self.layout_stack(&idxs, area, false);
+                }
             }
-            let rect = Rect::new(content.x, y, content.width, h);
-            self.panels[i].rect = rect;
-            used += h;
-            y += h;
         }
         self.draw_header(f, header, snap, hidden);
-        if !self.has(View::Cpu) {
-            // No CPU panel drawn this frame: drop the stale pixel-graph
-            // anchor so the overlay never lands on the wrong panel.
-            self.graph_rect = Rect::default();
-        }
         for i in 0..self.panels.len() {
             let panel = self.panels[i];
             if panel.rect.height > 0 {
@@ -1100,7 +1206,7 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 38] = [
+        const KEYS: [(&str, &str); 40] = [
             ("c", "toggle the cpu panel"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
             ("l", "long-term 1/5/15 minute cpu averages (cpu panel)"),
@@ -1120,6 +1226,11 @@ impl Ui {
             ),
             ("Tab", "select the next panel (Shift+Tab: previous)"),
             ("[ / ]", "move the selected panel up / down in the stack"),
+            ("|", "split the stack into 2 or 3 columns (cycles)"),
+            (
+                "Ctrl+Left / Ctrl+Right",
+                "move the selected panel between columns",
+            ),
             ("s", "cycle process sort: nice, cpu, memory, i-o"),
             (
                 "1 3 4 5",
@@ -2853,5 +2964,159 @@ mod tests {
         assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 35 + 2)));
         assert!(ui.reorder.is_none());
         assert_eq!(ui.views(), vec![View::Mem, View::Mhz, View::Cpu]);
+    }
+
+    /// Issue #21: `|` cycles the requested column count 1 -> 2 -> 3 -> 1, and
+    /// the selected panel walks between them with Ctrl+Left/Right. Both clamp
+    /// at the edges instead of pushing a panel off the stack.
+    #[test]
+    fn columns_cycle_and_panels_move_between_them() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        assert_eq!(ui.columns, 1);
+        // No selection: nothing to move.
+        assert!(!ui.move_active_column(true));
+        assert!(!ui.move_active_column(false));
+
+        assert!(ui.cycle_columns());
+        assert_eq!(ui.columns, 2);
+        assert!(ui.cycle_columns());
+        assert_eq!(ui.columns, MAX_COLUMNS);
+        assert!(ui.cycle_columns());
+        assert_eq!(ui.columns, 1);
+
+        ui.toggle_panel(View::Mem);
+        ui.columns = 3;
+        assert!(ui.select_next());
+        assert_eq!(ui.active, Some(View::Cpu));
+
+        assert!(ui.move_active_column(true));
+        assert_eq!(ui.panel(View::Cpu).unwrap().column, 1);
+        assert!(ui.move_active_column(true));
+        assert_eq!(ui.panel(View::Cpu).unwrap().column, 2);
+        // At the right edge of the requested columns: a no-op.
+        assert!(!ui.move_active_column(true));
+        assert_eq!(ui.panel(View::Cpu).unwrap().column, 2);
+        assert!(ui.move_active_column(false));
+        assert_eq!(ui.panel(View::Cpu).unwrap().column, 1);
+        assert!(ui.move_active_column(false));
+        assert_eq!(ui.panel(View::Cpu).unwrap().column, 0);
+        assert!(!ui.move_active_column(false));
+        assert_eq!(ui.panel(View::Cpu).unwrap().column, 0);
+    }
+
+    /// A panel toggled off while selected leaves `active` pointing at a view
+    /// that is gone; moving it between columns clears the stale selection
+    /// instead of acting on nothing.
+    #[test]
+    fn move_active_column_clears_a_stale_selection() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        ui.columns = 2;
+        ui.select_next();
+        assert_eq!(ui.active, Some(View::Cpu));
+        // toggle_panel never touches `active`, so the selection goes stale.
+        ui.toggle_panel(View::Cpu);
+        assert!(!ui.has(View::Cpu));
+        assert_eq!(ui.active, Some(View::Cpu));
+        assert!(!ui.move_active_column(true));
+        assert_eq!(ui.active, None);
+    }
+
+    /// Issue #21: the effective column count is the requested count clamped by
+    /// the panel count (no column is ever left empty) and by the terminal
+    /// width (no column narrower than [`MIN_COL_W`]).
+    #[test]
+    fn effective_columns_clamps_by_panels_and_width() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.columns = MAX_COLUMNS;
+        // One panel: never more than one column.
+        assert_eq!(ui.effective_columns(300), 1);
+        ui.toggle_panel(View::Mem);
+        // Two panels: at most two columns, whatever is requested.
+        assert_eq!(ui.effective_columns(300), 2);
+        // Width caps it: 120 columns fits two, 119 fits one.
+        assert_eq!(ui.effective_columns(MIN_COL_W * 2), 2);
+        assert_eq!(ui.effective_columns(MIN_COL_W * 2 - 1), 1);
+        assert_eq!(ui.effective_columns(0), 1);
+        // A single column is always at least one, even on a tiny terminal.
+        ui.columns = 1;
+        assert_eq!(ui.effective_columns(10), 1);
+    }
+
+    /// Issue #21: with two columns requested on a wide terminal the stack
+    /// splits into equal-width columns, each stacking its own panels, and the
+    /// last column absorbs the rounding remainder.
+    #[test]
+    fn two_columns_split_the_width() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        // `|` splits the two panels one per column.
+        assert!(ui.cycle_columns());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 60)).unwrap();
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+
+        // 121 / 2 = 60 each; the second column takes the extra column.
+        assert_eq!(
+            ui.panel(View::Cpu).unwrap().rect,
+            Rect::new(0, 1, 60, View::Cpu.rows())
+        );
+        assert_eq!(
+            ui.panel(View::Mem).unwrap().rect,
+            Rect::new(60, 1, 61, View::Mem.rows())
+        );
+    }
+
+    /// Issue #21: a panel parked past the last rendered column stacks into it
+    /// instead of vanishing, so moving a panel on a wide terminal and then
+    /// narrowing the screen still shows every panel.
+    #[test]
+    fn panel_past_the_last_column_stacks_into_it() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        ui.toggle_panel(View::Mhz);
+        ui.columns = 1;
+        // Park the last panel two columns over, as a move made on a wider
+        // terminal would have left it.
+        ui.panel_mut(View::Mhz).unwrap().column = 2;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 60)).unwrap();
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+
+        // One column: every panel is full width and still stacks in order.
+        let mhz = ui.panel(View::Mhz).unwrap();
+        assert_eq!(mhz.rect.x, 0);
+        assert_eq!(mhz.rect.width, 200);
+        assert_eq!(mhz.rect.y, 1 + View::Cpu.rows() + View::Mem.rows());
+    }
+
+    /// Issue #21: the pixel-graph overlay anchors to wherever the CPU panel
+    /// landed, so moving the panel into another column keeps the graphics in
+    /// sync instead of stranding them on the old rect.
+    #[test]
+    fn graph_overlay_follows_the_cpu_panel_into_a_column() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        ui.toggle_panel(View::Mem);
+        // Two columns: cpu left, memory right.
+        assert!(ui.cycle_columns());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 60)).unwrap();
+
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+        let cpu = ui.panel(View::Cpu).unwrap().rect;
+        assert_eq!(cpu.x, 0);
+        assert_eq!(ui.graph_rect.x, cpu.x + 1);
+        assert_eq!(ui.graph_rect.width, cpu.width - 2);
+        let old_x = ui.graph_rect.x;
+
+        // Move the CPU panel into the right-hand column and redraw.
+        ui.select_next();
+        assert_eq!(ui.active, Some(View::Cpu));
+        assert!(ui.move_active_column(true));
+        term.draw(|f| ui.draw(f, &None)).unwrap();
+
+        let cpu = ui.panel(View::Cpu).unwrap().rect;
+        assert_eq!(cpu.x, 60);
+        // The anchor moved with the panel instead of stranding on the old x.
+        assert_eq!(ui.graph_rect.x, cpu.x + 1);
+        assert_eq!(ui.graph_rect.width, cpu.width - 2);
+        assert_ne!(ui.graph_rect.x, old_x);
     }
 }

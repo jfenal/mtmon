@@ -136,6 +136,8 @@ panels (nmon-style stack; keys toggle panels on and off):
 panel stack:
   Tab    select the next panel (Shift+Tab: previous)
   [ ]    move the selected panel up / down in the stack
+  |      split the stack into 2 or 3 columns (cycles)
+  Ctrl+Left / Ctrl+Right  move the selected panel between columns
   mouse  drag a panel to reorder it; drag a border row to resize
 
 cpu view:
@@ -413,6 +415,25 @@ fn run(
                 }
                 KeyCode::Char(']') => {
                     if ui.move_active(false) {
+                        force = true;
+                    }
+                }
+                // Multi-column stacks (issue #21): `|` splits the stack into
+                // 2 or 3 equal columns, Ctrl+Left/Right moves the selected
+                // panel between them. Digits stay panel-local; the arrows are
+                // only bound with Ctrl so plain navigation is untouched.
+                KeyCode::Char('|') => {
+                    if ui.cycle_columns() {
+                        force = true;
+                    }
+                }
+                KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if ui.move_active_column(false) {
+                        force = true;
+                    }
+                }
+                KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if ui.move_active_column(true) {
                         force = true;
                     }
                 }
