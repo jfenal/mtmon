@@ -13,8 +13,16 @@ works identically over SSH, inside tmux, on xterm, or on a terminal with no imag
 support at all. Graphics are an enhancement, never a requirement — and when the
 terminal can't take them, mtmon doesn't degrade, it just doesn't upgrade.
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Default stack](docs/cpu.png)<br>Default stack: CPU history, memory, load | ![Panel stack](docs/stack.png)<br>Disks and filesystems stacked |
+| ![Two columns](docs/columns.png)<br>Two columns: CPU, memory, per-core MHz | ![Processes](docs/proc.png)<br>CPU and the process list |
+
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Install](#install)
 - [Running](#running)
 - [Keys](#keys)

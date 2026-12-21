@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Regenerate the showcase screenshots into assets/ using shot.py.
+# Regenerate the showcase screenshots into docs/ using shot.py.
 #
 # Layouts: cpu (default stack), stacked disks+filesystems, two-column
 # cpu+mem/mhz, and cpu+processes. Cell grid is 11x25 px, matching the
-# historical assets/*.png, so SHOT_SIZE defaults to 19 with DejaVu Sans
+# historical docs/*.png, so SHOT_SIZE defaults to 19 with DejaVu Sans
 # Mono (the SHOT_FONT default of shot.py, Hack, is often missing).
 #
 # Usage: shots.sh [-w SECS] [DIR]
 #        -w SECS  seconds mtmon runs before the first capture (default
 #                 60); longer runs fill the history graphs.
-#        DIR      output directory (default assets/)
+#        DIR      output directory (default docs/)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,7 +21,7 @@ while [[ $# -gt 0 ]]; do
         *)         OUT_DIR="$1"; shift ;;
     esac
 done
-OUT_DIR="${OUT_DIR:-$ROOT/assets}"
+OUT_DIR="${OUT_DIR:-$ROOT/docs}"
 
 [[ "$WAIT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || {
     echo "error: -w takes a number of seconds" >&2
