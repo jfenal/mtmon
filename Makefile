@@ -4,7 +4,7 @@ BINDIR  = $(PREFIX)/bin
 # Version from the root Cargo.toml (names the rpm source tarball).
 VERSION := $(shell sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -1)
 
-.PHONY: all install uninstall clean rpm
+.PHONY: all install uninstall clean rpm pty-test
 
 all:
 	cargo build --release
@@ -17,6 +17,17 @@ uninstall:
 
 clean:
 	cargo clean
+
+# Development-only: build a debug binary and run every PTY UI harness under
+# tests/pty/. Not wired into CI.
+pty-test:
+	cargo build
+	@fail=0; for t in tests/pty/pty_*_test.py; do \
+		echo "== $$t"; \
+		python3 "$$t" || fail=1; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "PTY harness failures above" >&2; exit 1; fi; \
+	echo "all PTY harnesses passed"
 
 # Build an .rpm for the Fedora/RHEL family. Requires rpmbuild (rpm-build),
 # cargo and rust on the host. Output: target/rpm/RPMS/<arch>/mtmon-*.rpm

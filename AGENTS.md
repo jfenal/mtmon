@@ -17,7 +17,9 @@ Features are tracked as GitHub issues and built one issue at a time.
 |---|---|
 | `src/` | mtmon binary: CLI + run loop (`main.rs`), views (`ui.rs`), capture (`capture.rs`), samplers (`metrics/`) |
 | `ratatui-graphics/` | graphics library crate (kitty protocol probe/encode/transmit) |
-| `Makefile` | `make install` (defaults to `~/.cargo`, honors `DESTDIR`), `uninstall`, `clean`, `rpm` |
+| `Makefile` | `make install` (defaults to `~/.cargo`, honors `DESTDIR`), `uninstall`, `clean`, `rpm`, `pty-test` |
+| `tests/pty/` | PTY UI harnesses (python3 stdlib only): keys, layout, resize, mouse, reorder. Run with `make pty-test`; development-only, not in CI |
+| `scripts/` | dev tools: `shot.py` renders an mtmon pty session to PNG (needs Pillow) |
 | `README.md` | user-facing docs: keys, capture, terminal graphics support matrix |
 
 `ratatui-graphics` is a **git submodule**: it lives in its own repository
@@ -92,7 +94,9 @@ Gotchas:
 
 - The TUI cannot run from a sandboxed shell: no controlling tty means
   `enable_raw_mode()` fails with ENXIO. Test the live UI through a pty
-  (`pty.fork` + `TIOCSWINSZ`); see issue #12 for the harness plan.
+  (`pty.fork` + `TIOCSWINSZ`). The harnesses live in `tests/pty/` — run them
+  all with `make pty-test` (they default to `target/debug/mtmon`, resolved
+  from the repo root, and exit non-zero on failure).
 - Standalone crate check (run before pushing crate changes — the submodule
   builds on its own):
 

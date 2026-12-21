@@ -277,6 +277,8 @@ cargo fmt --check
 Use the rustup stable toolchain (see the note above). The TUI can't run from a
 sandboxed shell — without a controlling tty, `enable_raw_mode()` fails with `ENXIO` —
 so the live UI is exercised through a pty harness (`pty.fork` + `TIOCSWINSZ`).
+The harnesses live in `tests/pty/`; `make pty-test` builds a debug binary and
+runs them all (development-only, not part of CI).
 
 ### Layout
 
