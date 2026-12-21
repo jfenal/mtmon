@@ -13,10 +13,6 @@ works identically over SSH, inside tmux, on xterm, or on a terminal with no imag
 support at all. Graphics are an enhancement, never a requirement — and when the
 terminal can't take them, mtmon doesn't degrade, it just doesn't upgrade.
 
-| CPU | Panel stack | Multi-column | Processes |
-|---|---|---|---|
-| ![cpu view](assets/cpu.png) | ![stacked panels](assets/stack.png) | ![two columns](assets/columns.png) | ![process list](assets/proc.png) |
-
 ## Contents
 
 - [Install](#install)
@@ -302,7 +298,6 @@ first, and then landed in mtmon by advancing the submodule pointer.
   nmon established and stands on its work.
 - **[maki](https://github.com/jfenal/maki)** — the CLI coding agent used to build
   mtmon.
-- **Model** — mtmon was written with maki driven by an Exa-hosted Qwen3-35B-A3B model.
 - **Strata** — credit for Strata's contribution is still to be written up; this
   section will be updated when that lands.
 
