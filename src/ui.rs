@@ -17,7 +17,7 @@ use ratatui::{
 
 use crate::metrics::{Snapshot, cpu, disk, net, nfs};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Cpu,
     Mem,
@@ -47,6 +47,52 @@ impl View {
             View::Proc => "PROCESSES",
             View::Kernel => "KERNEL",
         }
+    }
+
+    /// All views in cycling order (declaration order). Keep in sync with the
+    /// enum: `next` panics on a variant missing here.
+    pub const ALL: [View; 11] = [
+        View::Cpu,
+        View::Mem,
+        View::Mhz,
+        View::Net,
+        View::Nfs,
+        View::Disk,
+        View::Diskmap,
+        View::DiskGroups,
+        View::Filesystem,
+        View::Proc,
+        View::Kernel,
+    ];
+
+    /// Case-insensitive lookup for `--view <name>`: panel names and common
+    /// aliases, ignoring case, spaces, `-` and `_`. Returns `None` for
+    /// anything unknown.
+    pub fn from_name(name: &str) -> Option<View> {
+        let n = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
+        match n.as_str() {
+            "cpu" => Some(View::Cpu),
+            "mem" | "memory" => Some(View::Mem),
+            "mhz" => Some(View::Mhz),
+            "net" | "network" => Some(View::Net),
+            "nfs" => Some(View::Nfs),
+            "disk" | "disks" => Some(View::Disk),
+            "diskmap" => Some(View::Diskmap),
+            "diskgroups" | "groups" => Some(View::DiskGroups),
+            "fs" | "filesystem" | "filesystems" => Some(View::Filesystem),
+            "proc" | "process" | "processes" => Some(View::Proc),
+            "kernel" => Some(View::Kernel),
+            _ => None,
+        }
+    }
+
+    /// The next view in [`View::ALL`], wrapping around to the first.
+    pub fn next(self) -> View {
+        let i = Self::ALL
+            .iter()
+            .position(|&v| v == self)
+            .expect("View variant missing from ALL");
+        Self::ALL[(i + 1) % Self::ALL.len()]
     }
 }
 
@@ -411,7 +457,7 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 32] = [
+        const KEYS: [(&str, &str); 35] = [
             ("c", "cpu view"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
             ("l", "long-term 1/5/15 minute cpu averages (cpu view)"),
@@ -437,6 +483,7 @@ impl Ui {
             (".", "hide idle disks and processes"),
             ("space", "refresh the screen now"),
             ("0", "reset the peak values"),
+            ("v", "toggle auto view cycling (default period 60s)"),
             ("+ / =", "slower sampling (interval x2)"),
             ("-", "faster sampling (interval /2)"),
             ("h / ?", "toggle this help"),
@@ -447,6 +494,8 @@ impl Ui {
             ("Ctrl-C", "quit"),
             ("", ""),
             ("-i <secs>", "set sampling interval at startup (0.2-10s)"),
+            ("--view <name>", "start on a chosen view"),
+            ("--cycle <secs>", "auto-advance views every N seconds"),
         ];
 
         let key_w = KEYS.iter().map(|(k, _)| k.len()).max().unwrap_or(8);
@@ -1775,5 +1824,41 @@ mod tests {
         avg.update(1.0, 25.0, &[25.0, 25.0]);
         assert_eq!(avg.per_core.len(), 2);
         assert_eq!(avg.per_core[0], [25.0; 3]);
+    }
+
+    /// `--view` accepts panel names, aliases, and any case/spacing.
+    #[test]
+    fn view_from_name_accepts_names_and_aliases() {
+        assert_eq!(View::from_name("cpu"), Some(View::Cpu));
+        assert_eq!(View::from_name("CPU"), Some(View::Cpu));
+        assert_eq!(View::from_name("Memory"), Some(View::Mem));
+        assert_eq!(View::from_name("mem"), Some(View::Mem));
+        assert_eq!(View::from_name("mhz"), Some(View::Mhz));
+        assert_eq!(View::from_name("net"), Some(View::Net));
+        assert_eq!(View::from_name("network"), Some(View::Net));
+        assert_eq!(View::from_name("nfs"), Some(View::Nfs));
+        assert_eq!(View::from_name("disks"), Some(View::Disk));
+        assert_eq!(View::from_name("disk map"), Some(View::Diskmap));
+        assert_eq!(View::from_name("disk-map"), Some(View::Diskmap));
+        assert_eq!(View::from_name("disk groups"), Some(View::DiskGroups));
+        assert_eq!(View::from_name("groups"), Some(View::DiskGroups));
+        assert_eq!(View::from_name("fs"), Some(View::Filesystem));
+        assert_eq!(View::from_name("filesystems"), Some(View::Filesystem));
+        assert_eq!(View::from_name("proc"), Some(View::Proc));
+        assert_eq!(View::from_name("processes"), Some(View::Proc));
+        assert_eq!(View::from_name("kernel"), Some(View::Kernel));
+        assert_eq!(View::from_name("bogus"), None);
+        assert_eq!(View::from_name(""), None);
+    }
+
+    /// Cycling walks every view in `ALL` order and wraps back to the first.
+    #[test]
+    fn view_next_walks_all_views_and_wraps() {
+        let mut v = View::Cpu;
+        for &expected in View::ALL.iter() {
+            assert_eq!(v, expected);
+            v = v.next();
+        }
+        assert_eq!(v, View::Cpu);
     }
 }

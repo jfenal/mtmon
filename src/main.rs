@@ -36,6 +36,8 @@ fn main() {
     let mut graphics = false;
     let mut disk_groups: Vec<metrics::disk::DiskGroup> = Vec::new();
     let mut disk_groups_auto = false;
+    let mut start_view = ui::View::Cpu;
+    let mut cycle_ms: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -72,6 +74,34 @@ fn main() {
                     eprintln!("mtmon: -m requires a directory");
                     std::process::exit(2);
                 }));
+            }
+            "--view" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("mtmon: --view requires a view name");
+                    std::process::exit(2);
+                });
+                start_view = ui::View::from_name(&v).unwrap_or_else(|| {
+                    eprintln!(
+                        "mtmon: unknown view '{v}' (valid: cpu, mem, mhz, net, nfs, disk, \
+                         diskmap, diskgroups, filesystem, proc, kernel)"
+                    );
+                    std::process::exit(2);
+                });
+            }
+            "--cycle" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("mtmon: --cycle requires a value in seconds");
+                    std::process::exit(2);
+                });
+                let secs: f64 = v.parse().unwrap_or_else(|_| {
+                    eprintln!("mtmon: --cycle requires a number of seconds");
+                    std::process::exit(2);
+                });
+                if secs.is_nan() || secs < 1.0 {
+                    eprintln!("mtmon: --cycle must be at least 1 second");
+                    std::process::exit(2);
+                }
+                cycle_ms = Some((secs * 1000.0) as u64);
             }
             "--headless" => headless = true,
             "--graphics" => graphics = true,
@@ -123,9 +153,14 @@ quality of life:
   .       hide idle disks (%busy < 1) and processes (%CPU < 0.1)
   space   refresh the screen now
   0       reset the peak values
+  v       toggle auto view cycling (period: --cycle, default 60s)
 
 other:
   --graphics         start with pixel graphics when supported
+  --view <name>      start on a view: cpu, mem, mhz, net, nfs, disk,
+                     diskmap, diskgroups, filesystem, proc, kernel
+  --cycle <secs>     auto-advance through all views every N seconds
+                     (starts cycling immediately; v toggles)
   + / =  slower sampling (interval x2)
   -      faster sampling (interval /2)
   q      quit
@@ -161,6 +196,10 @@ capture (nmon-compatible):
     }
 
     let dgroups = (disk_groups, disk_groups_auto);
+    let view_opts = ViewOpts {
+        start: start_view,
+        cycle_ms,
+    };
     let result = if capturing {
         if headless {
             run_headless(
@@ -177,12 +216,13 @@ capture (nmon-compatible):
                 count,
                 graphics,
                 dgroups,
+                view_opts,
             )
         }
     } else if headless {
         Ok(())
     } else {
-        run(interval_ms, None, None, 0, graphics, dgroups)
+        run(interval_ms, None, None, 0, graphics, dgroups, view_opts)
     };
     if let Err(e) = result {
         eprintln!("mtmon: {e}");
@@ -216,6 +256,16 @@ fn run_headless(
     Ok(())
 }
 
+/// Startup view options: `--view <name>` and `--cycle <secs>`.
+#[derive(Clone, Copy)]
+struct ViewOpts {
+    /// Initial view; defaults to CPU.
+    start: ui::View,
+    /// Auto-cycle period in ms; `None` starts with cycling off, and the `v`
+    /// key then toggles it at a 60 s default period.
+    cycle_ms: Option<u64>,
+}
+
 fn run(
     interval_ms: u64,
     file: Option<&str>,
@@ -223,6 +273,7 @@ fn run(
     count: u64,
     graphics: bool,
     dgroups: (Vec<metrics::disk::DiskGroup>, bool),
+    opts: ViewOpts,
 ) -> io::Result<()> {
     let mut cap = match count {
         0 => None,
@@ -257,10 +308,17 @@ fn run(
     ui.graphics = gfx_on;
     ui.disk_groups = dgroups.0;
     ui.disk_groups_auto = dgroups.1;
+    set_view(&mut ui, opts.start);
     let mut last_draw = Instant::now();
     // Set by `space` (and by the visual toggles below) to redraw immediately
     // instead of waiting for the next sampling interval.
     let mut force = false;
+    // Auto view cycling: `--cycle` starts it enabled; `v` toggles it with a
+    // 60 s default period when the flag was not given.
+    let cycle_period_ms = opts.cycle_ms.unwrap_or(60_000);
+    let mut cycling = opts.cycle_ms.is_some();
+    let mut next_cycle_at =
+        cycling.then(|| Instant::now() + Duration::from_millis(cycle_period_ms));
 
     loop {
         if event::poll(Duration::from_millis(50))?
@@ -289,6 +347,7 @@ fn run(
                 }
                 continue;
             }
+            let view_before = ui.view;
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('h') | KeyCode::Char('?') => {
@@ -383,9 +442,34 @@ fn run(
                 }
                 KeyCode::Char(' ') => force = true,
                 KeyCode::Char('0') => ui.peaks.reset(),
+                KeyCode::Char('v') => {
+                    cycling = !cycling;
+                    next_cycle_at =
+                        cycling.then(|| Instant::now() + Duration::from_millis(cycle_period_ms));
+                    force = true;
+                }
                 KeyCode::Char('+') | KeyCode::Char('=') => bump_interval(&interval, 2.0),
                 KeyCode::Char('-') => bump_interval(&interval, 0.5),
                 _ => {}
+            }
+            // A manual view switch restarts the cycle timer so the choice is
+            // not immediately replaced by the next auto-advance.
+            if cycling && ui.view != view_before {
+                next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
+            }
+        }
+        // Auto view cycling: advance when the period elapses. While the help
+        // screen is up, the cycle stays paused and does not go overdue.
+        if cycling {
+            if ui.show_help {
+                next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
+            } else if let Some(at) = next_cycle_at
+                && Instant::now() >= at
+            {
+                let next = ui.view.next();
+                set_view(&mut ui, next);
+                next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
+                force = true;
             }
         }
         if force || last_draw.elapsed() >= Duration::from_millis(interval.load(Ordering::Relaxed)) {
