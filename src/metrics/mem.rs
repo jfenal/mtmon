@@ -134,8 +134,10 @@ pub fn vmstat_rate(
 ) -> VmstatSample {
     let d = |p: u64, c: u64| (c.saturating_sub(p)) as f64 / dt;
     VmstatSample {
-        pgpgin_kb: d(prev.pgpgin, cur.pgpgin) * page_kb as f64,
-        pgpgout_kb: d(prev.pgpgout, cur.pgpgout) * page_kb as f64,
+        // pgpgin/pgpgout are already reported by the kernel in kilobytes;
+        // only the swap counters are genuine page counts needing conversion.
+        pgpgin_kb: d(prev.pgpgin, cur.pgpgin),
+        pgpgout_kb: d(prev.pgpgout, cur.pgpgout),
         pswpin_kb: d(prev.pswpin, cur.pswpin) * page_kb as f64,
         pswpout_kb: d(prev.pswpout, cur.pswpout) * page_kb as f64,
         pgscan_ps: d(prev.pgscan, cur.pgscan),
@@ -303,13 +305,13 @@ nr_slab_reclaimable 398097
     }
 
     #[test]
-    fn vmstat_rate_converts_pages() {
+    fn vmstat_rate_scales_only_swap_page_counters() {
         let prev = parse_vmstat(VMSTAT);
         let mut cur = parse_vmstat(VMSTAT);
-        cur.pgpgin += 1000; // 1000 pages in 2s
-        cur.pswpout += 4;
+        cur.pgpgin += 1000; // 1000 KB in 2s — already KB, no page conversion
+        cur.pswpout += 4; // 4 pages in 2s — genuine page counts
         let r = vmstat_rate(&prev, &cur, 2.0, 4);
-        assert!((r.pgpgin_kb - 2000.0).abs() < 1e-9);
+        assert!((r.pgpgin_kb - 500.0).abs() < 1e-9);
         assert!((r.pgpgout_kb).abs() < 1e-9);
         assert!((r.pswpout_kb - 8.0).abs() < 1e-9);
         assert!(r.pgscan_ps.abs() < 1e-9);
