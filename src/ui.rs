@@ -148,7 +148,7 @@ impl View {
     pub fn rows(&self) -> u16 {
         match self {
             View::Cpu => 12,
-            View::Mem => 22,
+            View::Mem => 18,
             View::Mhz => 6,
             View::Net => 21,
             View::Nfs => 8,
@@ -440,6 +440,8 @@ pub struct Ui {
     pub cpu_wide: bool,
     /// CPU view `l`: show the rolling 1/5/15-minute averages.
     pub long_avg: bool,
+    /// `H`: show the rolling memory-usage history above the memory bars.
+    pub mem_history: bool,
     /// `b`: monochrome. Colours are stripped from the finished buffer rather
     /// than threaded through every styled span, so bold and dim survive and
     /// the layout still reads. Also keeps 24-bit escape sequences off slow
@@ -493,6 +495,7 @@ impl Ui {
             disk_groups_auto: false,
             cpu_wide: false,
             long_avg: false,
+            mem_history: true,
             bw: false,
             no_box: false,
             busy_only: false,
@@ -1203,11 +1206,12 @@ impl Ui {
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        const KEYS: [(&str, &str); 40] = [
+        const KEYS: [(&str, &str); 41] = [
             ("c", "toggle the cpu panel"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
             ("l", "long-term 1/5/15 minute cpu averages (cpu panel)"),
             ("m", "toggle the memory panel"),
+            ("H", "show or hide the memory history graph"),
             ("M", "toggle the per-core MHz panel"),
             ("n", "toggle the network panel"),
             ("N", "toggle the nfs panel"),
@@ -1500,64 +1504,67 @@ impl Ui {
         };
         let m = &s.mem;
         let v = &s.vmstat;
-        let used_pct = if m.total_kb > 0 {
-            m.used_kb as f64 * 100.0 / m.total_kb as f64
-        } else {
-            0.0
-        };
-        let swap_pct = if m.swap_total_kb > 0 {
-            m.swap_used_kb as f64 * 100.0 / m.swap_total_kb as f64
-        } else {
-            0.0
-        };
-        // `used  `/`swap  ` labels plus the right-hand `NNNN / NNNN` values
-        // leave 26 columns for the bars (KB width varies, so this is a budget).
+        // `used  `/`cache  `/`swap  ` labels plus the right-hand `NNN / NNN`
+        // values leave 26 columns for the bars (the KB width varies, so this
+        // is a budget, not a measure).
         const FLANK_W: u16 = 26;
         let bar_w = inner.width.saturating_sub(FLANK_W) as usize;
-        let mut lines = vec![Line::from(vec![
-            Span::styled("used  ", LABEL),
-            Span::styled(
-                pct_bar(used_pct, bar_w),
-                Style::new().fg(pct_color(used_pct)),
-            ),
-            Span::raw(format!("  {} / {}", fmt_kb(m.used_kb), fmt_kb(m.total_kb))),
-        ])];
+        let pct_of_total = |kb: u64| {
+            if m.total_kb > 0 {
+                kb as f64 * 100.0 / m.total_kb as f64
+            } else {
+                0.0
+            }
+        };
+        let bar = |label: &'static str, pct: f64, value: String| {
+            Line::from(vec![
+                Span::styled(label, LABEL),
+                Span::styled(pct_bar(pct, bar_w), Style::new().fg(pct_color(pct))),
+                Span::raw(format!("  {value}")),
+            ])
+        };
+
+        // `H` shows or hides the rolling history. It gets its own row above
+        // the bars rather than sharing one with the CPU panel's pixel graph.
+        let (spark, body) = if self.mem_history {
+            let [a, b] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+            (Some(a), b)
+        } else {
+            (None, inner)
+        };
+        if let Some(a) = spark {
+            let data: Vec<u64> = self.hist_mem.iter().copied().collect();
+            f.render_widget(Sparkline::default().data(data), a);
+        }
+
+        // `used` and `cache` are both needed to read the machine: on a
+        // cache-heavy host `used` alone looks idle while most of RAM is in
+        // page cache, which the kernel will hand back on demand.
+        let cache = m.cache_kb();
+        let mut lines = vec![bar(
+            "used  ",
+            pct_of_total(m.used_kb),
+            format!("{}/{}", fmt_kb(m.used_kb), fmt_kb(m.total_kb)),
+        )];
+        lines.push(bar("cache ", pct_of_total(cache), fmt_kb(cache)));
         if m.swap_total_kb > 0 {
-            lines.push(Line::from(vec![
-                Span::styled("swap  ", LABEL),
-                Span::styled(
-                    pct_bar(swap_pct, bar_w),
-                    Style::new().fg(pct_color(swap_pct)),
-                ),
-                Span::raw(format!(
-                    "  {} / {}",
-                    fmt_kb(m.swap_used_kb),
-                    fmt_kb(m.swap_total_kb)
-                )),
-            ]));
+            lines.push(bar(
+                "swap  ",
+                m.swap_used_kb as f64 * 100.0 / m.swap_total_kb as f64,
+                format!("{}/{}", fmt_kb(m.swap_used_kb), fmt_kb(m.swap_total_kb)),
+            ));
         } else {
             lines.push(Line::from(Span::styled("swap  none", DIM)));
         }
+        // Paging rates come before the detail grid: they are the only rows
+        // that move every sample, so a panel clipped at the bottom loses
+        // gauges rather than the numbers that actually change.
         lines.extend([
             Line::from(""),
-            kv("Total", &fmt_kb(m.total_kb)),
-            kv("Used", &fmt_kb(m.used_kb)),
-            kv("Available", &fmt_kb(m.avail_kb)),
-            kv("Buffers", &fmt_kb(m.buffers_kb)),
-            kv("Cached", &fmt_kb(m.cached_kb)),
-            kv("SReclaimable", &fmt_kb(m.sreclaim_kb)),
-            kv("SUnreclaim", &fmt_kb(m.sunreclaim_kb)),
-            Line::from(""),
-            kv("Dirty", &fmt_kb(m.dirty_kb)),
-            kv("Writeback", &fmt_kb(m.writeback_kb)),
-            kv("Mapped", &fmt_kb(m.mapped_kb)),
-            kv("Commit_AS", &fmt_kb(m.committed_as_kb)),
-            kv("PageTables", &fmt_kb(m.pagetables_kb)),
-            Line::from(""),
             Line::from(vec![
-                Span::styled("paging       ", LABEL),
+                Span::styled("paging      ", LABEL),
                 Span::raw(format!(
-                    "read {:.0} KB/s  write {:.0} KB/s",
+                    "read {:.0} KB/s   write {:.0} KB/s",
                     v.pgpgin_kb, v.pgpgout_kb
                 )),
             ]),
@@ -1571,11 +1578,52 @@ impl Ui {
             Line::from(vec![
                 Span::styled("             ", DIM),
                 Span::raw(format!(
-                    "scan {:.0} pg/s  steal {:.0} pg/s",
+                    "scan {:.0} pg/s    steal {:.0} pg/s",
                     v.pgscan_ps, v.pgsteal_ps
                 )),
             ]),
+            Line::from(""),
         ]);
+        // Detail grid: two columns so the static gauges stop costing a row
+        // each. A narrow or split panel keeps the six that still fit the
+        // reserved height instead of wrapping into a taller single column.
+        const COL_W: usize = 26; // 13-char label + 11-char value + 2 gap
+        let two_col = body.width as usize >= COL_W * 2;
+        let gauges: [(&str, String); 12] = [
+            ("Total", fmt_kb(m.total_kb)),
+            ("Used", fmt_kb(m.used_kb)),
+            ("Available", fmt_kb(m.avail_kb)),
+            ("Buffers", fmt_kb(m.buffers_kb)),
+            ("Cached", fmt_kb(m.cached_kb)),
+            ("SReclaimable", fmt_kb(m.sreclaim_kb)),
+            ("SUnreclaim", fmt_kb(m.sunreclaim_kb)),
+            ("Dirty", fmt_kb(m.dirty_kb)),
+            ("Writeback", fmt_kb(m.writeback_kb)),
+            ("Mapped", fmt_kb(m.mapped_kb)),
+            ("Commit_AS", fmt_kb(m.committed_as_kb)),
+            ("PageTables", fmt_kb(m.pagetables_kb)),
+        ];
+        let shown: Vec<(&str, String)> = if two_col {
+            gauges.to_vec()
+        } else {
+            gauges
+                .into_iter()
+                .filter(|(label, _)| {
+                    matches!(
+                        *label,
+                        "Total" | "Used" | "Available" | "Cached" | "Dirty" | "Commit_AS"
+                    )
+                })
+                .collect()
+        };
+        for pair in shown.chunks(2) {
+            let (l1, v1) = &pair[0];
+            let mut text = format!("{l1:<13}{v1:<11}");
+            if let Some((l2, v2)) = pair.get(1) {
+                text.push_str(&format!("{l2:<13}{v2:<11}"));
+            }
+            lines.push(Line::from(Span::raw(text)));
+        }
         if m.huge_total > 0 {
             lines.push(kv(
                 "hugepages",
@@ -1585,7 +1633,7 @@ impl Ui {
                 ),
             ));
         }
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines), body);
     }
 
     /// nmon `M` view: current vs maximum frequency for every core.
@@ -2711,7 +2759,7 @@ mod tests {
     fn default_panel_heights_match_audit() {
         let expected = [
             (View::Cpu, 12),
-            (View::Mem, 22),
+            (View::Mem, 18),
             (View::Mhz, 6),
             (View::Net, 21),
             (View::Nfs, 8),
@@ -2750,11 +2798,11 @@ mod tests {
     #[test]
     fn resize_recips_stack_without_reflow() {
         let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
-        ui.toggle_panel(View::Mem); // Cpu 12 + Mem 22 = 34 reserved rows
+        ui.toggle_panel(View::Mem); // Cpu 12 + Mem 18 = 30 reserved rows
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
 
         // The content area is 14 rows: the cpu panel's 12 fit, the memory
-        // panel's 22 do not, so memory is clipped off the bottom.
+        // panel's 18 do not, so memory is clipped off the bottom.
         term.draw(|f| ui.draw(f, &None)).unwrap();
         assert_eq!(ui.panel(View::Cpu).unwrap().rect.height, View::Cpu.rows());
         assert_eq!(ui.panel(View::Mem).unwrap().rect.height, 0);
@@ -2825,7 +2873,7 @@ mod tests {
     #[test]
     fn mouse_drag_resizes_panel_boundary() {
         let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
-        ui.toggle_panel(View::Mem); // Cpu 12 + Mem 22 = 34 reserved rows
+        ui.toggle_panel(View::Mem); // Cpu 12 + Mem 18 = 30 reserved rows
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 60)).unwrap();
         term.draw(|f| ui.draw(f, &None)).unwrap();
 
@@ -2850,22 +2898,22 @@ mod tests {
         )));
         assert!(ui.drag.is_some());
 
-        // ...dragging down 4 rows grows cpu to 16 and shrinks memory to 18,
+        // ...dragging down 4 rows grows cpu to 16 and shrinks memory to 14,
         // and the next draw places them accordingly.
         assert!(ui.mouse(mouse_event(
             MouseEventKind::Drag(MouseButton::Left),
             boundary + 4
         )));
         assert_eq!(ui.panel(View::Cpu).unwrap().height, 16);
-        assert_eq!(ui.panel(View::Mem).unwrap().height, 18);
+        assert_eq!(ui.panel(View::Mem).unwrap().height, 14);
         term.draw(|f| ui.draw(f, &None)).unwrap();
         assert_eq!(ui.panel(View::Mem).unwrap().rect.y, 1 + 16);
 
         // Dragging back up past the minimum clamps: cpu stops at the minimum
-        // and memory keeps the difference — the pair always sums to 34.
+        // and memory keeps the difference — the pair always sums to 30.
         assert!(ui.mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), 0)));
         assert_eq!(ui.panel(View::Cpu).unwrap().height, MIN_PANEL_H);
-        assert_eq!(ui.panel(View::Mem).unwrap().height, 34 - MIN_PANEL_H);
+        assert_eq!(ui.panel(View::Mem).unwrap().height, 30 - MIN_PANEL_H);
 
         // Release ends the drag; further drag events are inert.
         assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 0)));
@@ -2964,9 +3012,9 @@ mod tests {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 60)).unwrap();
         term.draw(|f| ui.draw(f, &None)).unwrap();
 
-        // Cpu rows 1..12 (title 1), Mem 13..34 (title 13), Mhz 35..40 (title 35).
-        // Row 13 is the cpu/memory boundary: a press there must resize, not
-        // reorder.
+        // Cpu rows 1..12 (title 1), Mem 13..30 (title 13), Mhz 31..36
+        // (title 31). Row 13 is the cpu/memory boundary: a press there must
+        // resize, not reorder.
         let boundary = 1 + View::Cpu.rows();
         assert!(ui.mouse(mouse_event(
             MouseEventKind::Down(MouseButton::Left),
@@ -2982,12 +3030,12 @@ mod tests {
         assert!(ui.reorder.is_some());
         assert_eq!(ui.reorder.as_ref().unwrap().view, View::Cpu);
 
-        assert!(ui.mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), 35 + 2)));
+        assert!(ui.mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), 31 + 2)));
         assert_eq!(ui.reorder.as_ref().unwrap().preview, Some(2));
         term.draw(|f| ui.draw(f, &None)).unwrap(); // render the drop preview
 
         // Release drops cpu at mhz's index: [Mem, Mhz, Cpu].
-        assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 35 + 2)));
+        assert!(ui.mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 31 + 2)));
         assert!(ui.reorder.is_none());
         assert_eq!(ui.views(), vec![View::Mem, View::Mhz, View::Cpu]);
     }
@@ -3196,25 +3244,35 @@ mod tests {
         let buf = term.backend().buffer().clone();
         let area = *buf.area();
 
-        // Locate the modal by its title row, then walk that row for the corner
-        // borders so the interior bounds do not depend on the KEYS length or
-        // the terminal width.
+        // Locate the modal by its title, then walk outwards along the title
+        // row to its corner glyphs. Taking the first and last `┌`/`┐` on the
+        // row is not enough: another bordered panel can share the title row
+        // — the cpu panel's "cores" block does at this terminal size — and
+        // its corners would be read as the modal's, widening the checked
+        // interior over bars the modal never covered.
         let needle = "mtmon help";
-        let title_y = (0..area.height)
-            .find(|&y| {
-                (0..area.width.saturating_sub(needle.len() as u16)).any(|x| {
-                    needle
-                        .chars()
-                        .enumerate()
-                        .all(|(i, c)| buf[(x + i as u16, y)].symbol() == c.to_string())
-                })
+        let at = |x: u16, y: u16| {
+            needle
+                .chars()
+                .enumerate()
+                .all(|(i, c)| buf[(x + i as u16, y)].symbol() == c.to_string())
+        };
+        let (title_y, title_x) = (0..area.height)
+            .find_map(|y| {
+                (0..area.width.saturating_sub(needle.len() as u16))
+                    .find(|&x| at(x, y))
+                    .map(|x| (y, x))
             })
-            .expect("help title row");
-        let left = (0..area.width)
-            .find(|&x| buf[(x, title_y)].symbol() == "┌")
-            .expect("modal left border");
-        let right = (0..area.width)
+            .expect("help title position");
+        // The title sits inside the top border, so only spaces and the corner
+        // itself separate it from the left edge; a border sharing the row
+        // (`─`) stops the scan before it runs away.
+        let left = (0..title_x)
             .rev()
+            .take_while(|&x| matches!(buf[(x, title_y)].symbol(), " " | "┌"))
+            .last()
+            .expect("modal left border");
+        let right = (title_x + needle.len() as u16..area.width)
             .find(|&x| buf[(x, title_y)].symbol() == "┐")
             .expect("modal right border");
 

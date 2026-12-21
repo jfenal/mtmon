@@ -2,6 +2,7 @@
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemSample {
     pub total_kb: u64,
+    pub free_kb: u64,
     pub avail_kb: u64,
     pub used_kb: u64,
     pub buffers_kb: u64,
@@ -56,6 +57,19 @@ pub struct CoreFreq {
     pub max_mhz: u64,
 }
 
+impl MemSample {
+    /// Reclaimable memory: buffers + page cache + reclaimable slab. `Cached`
+    /// already includes `Shmem`, and `SReclaimable` is the slab half of it,
+    /// so the three sum without double counting. This is the part of memory
+    /// the kernel hands back on demand — on a busy file server it dwarfs
+    /// `used_kb`, which is why the memory panel bars it on its own row.
+    pub fn cache_kb(&self) -> u64 {
+        self.buffers_kb
+            .saturating_add(self.cached_kb)
+            .saturating_add(self.sreclaim_kb)
+    }
+}
+
 pub fn read() -> MemSample {
     let mut s = std::fs::read_to_string("/proc/meminfo")
         .map(|t| parse_meminfo(&t))
@@ -75,6 +89,7 @@ pub fn parse_meminfo(text: &str) -> MemSample {
         let Ok(v) = v.parse::<u64>() else { continue };
         match k {
             "MemTotal:" => s.total_kb = v,
+            "MemFree:" => s.free_kb = v,
             "MemAvailable:" => s.avail_kb = v,
             "Buffers:" => s.buffers_kb = v,
             "Cached:" => s.cached_kb = v,
@@ -252,6 +267,7 @@ Hugepagesize:       2048 kB
     fn parses_meminfo_fields() {
         let s = parse_meminfo(MEMINFO);
         assert_eq!(s.total_kb, 32547036);
+        assert_eq!(s.free_kb, 1024000);
         assert_eq!(s.avail_kb, 20480000);
         assert_eq!(s.buffers_kb, 512000);
         assert_eq!(s.cached_kb, 8192000);
@@ -268,6 +284,12 @@ Hugepagesize:       2048 kB
         assert_eq!(s.swap_free_kb, 2097148);
         assert_eq!(s.huge_total, 0);
         assert_eq!(s.huge_size_kb, 2048);
+    }
+
+    #[test]
+    fn cache_kb_sums_buffers_cache_and_reclaimable_slab() {
+        let s = parse_meminfo(MEMINFO);
+        assert_eq!(s.cache_kb(), 512000 + 8192000 + 1592388);
     }
 
     #[test]
