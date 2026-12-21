@@ -249,7 +249,7 @@ fn vmstat_parses_and_sums_scan_and_steal() {
 }
 
 #[test]
-fn vmstat_rate_converts_pages_to_kilobytes() {
+fn vmstat_rate_converts_swap_pages_only() {
     let prev = mem::VmstatCounters {
         pgpgin: 1000,
         pgpgout: 2000,
@@ -266,9 +266,10 @@ fn vmstat_rate_converts_pages_to_kilobytes() {
     };
     let page_kb = 4;
     let r = mem::vmstat_rate(&prev, &cur, 2.0, page_kb);
-    // 500 pages over 2s at 4 kB/page = 1000 kB/s
-    assert!((r.pgpgin_kb - 1000.0).abs() < 1e-9, "got {}", r.pgpgin_kb);
-    assert!((r.pgpgout_kb - 2000.0).abs() < 1e-9);
+    // pgpgin/pgpgout are already in KB: 500 KB and 1000 KB over 2s.
+    assert!((r.pgpgin_kb - 250.0).abs() < 1e-9, "got {}", r.pgpgin_kb);
+    assert!((r.pgpgout_kb - 500.0).abs() < 1e-9);
+    // pswpin/pswpout are genuine page counts: 5 and 10 pages at 4 kB/page.
     assert!((r.pswpin_kb - 10.0).abs() < 1e-9);
     assert!((r.pswpout_kb - 20.0).abs() < 1e-9);
     assert_eq!(

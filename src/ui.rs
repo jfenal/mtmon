@@ -2279,8 +2279,9 @@ impl Ui {
             ),
             kv("Uptime", &fmt_dur(s.uptime_secs)),
             Line::from(""),
-            kv("Page in", &fmt_rate((k.pgpgin_per_sec as f64) * 4096.0)),
-            kv("Page out", &fmt_rate((k.pgpgout_per_sec as f64) * 4096.0)),
+            // fmt_rate is bytes-based; vmstat pgpgin/pgpgout rates are KB/s.
+            kv("Page in", &fmt_rate(k.pgpgin_per_sec * 1024.0)),
+            kv("Page out", &fmt_rate(k.pgpgout_per_sec * 1024.0)),
             kv("Maj faults", &format!("{:.1} /s", k.pgmajfault_per_sec)),
         ];
         f.render_widget(Paragraph::new(lines), inner);

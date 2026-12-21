@@ -17,8 +17,9 @@ pub struct KernelSample {
     pub forks_per_sec: f64,
     pub procs_running: u64,
     pub procs_blocked: u64,
-    pub pgpgin_per_sec: u64,
-    pub pgpgout_per_sec: u64,
+    /// KB/s — vmstat pgpgin/pgpgout are already reported in kilobytes.
+    pub pgpgin_per_sec: f64,
+    pub pgpgout_per_sec: f64,
     pub pgmajfault_per_sec: f64,
 }
 
@@ -66,8 +67,55 @@ pub fn rate(prev: &KernelCounters, cur: &KernelCounters, dt: f64) -> KernelSampl
         forks_per_sec: cur.processes.saturating_sub(prev.processes) as f64 / dt,
         procs_running: cur.procs_running,
         procs_blocked: cur.procs_blocked,
-        pgpgin_per_sec: cur.pgpgin.saturating_sub(prev.pgpgin),
-        pgpgout_per_sec: cur.pgpgout.saturating_sub(prev.pgpgout),
-        pgmajfault_per_sec: cur.pgmajfault.saturating_sub(prev.pgmajfault) as f64,
+        pgpgin_per_sec: cur.pgpgin.saturating_sub(prev.pgpgin) as f64 / dt,
+        pgpgout_per_sec: cur.pgpgout.saturating_sub(prev.pgpgout) as f64 / dt,
+        pgmajfault_per_sec: cur.pgmajfault.saturating_sub(prev.pgmajfault) as f64 / dt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_divides_vmstat_counters_by_dt() {
+        let prev = KernelCounters {
+            ctxt: 100,
+            intr: 50,
+            processes: 10,
+            pgpgin: 2000,
+            pgpgout: 3000,
+            pgmajfault: 40,
+            ..Default::default()
+        };
+        let cur = KernelCounters {
+            ctxt: 300,
+            intr: 150,
+            processes: 14,
+            pgpgin: 4000,
+            pgpgout: 7000,
+            pgmajfault: 80,
+            ..Default::default()
+        };
+        let r = rate(&prev, &cur, 2.0);
+        assert!((r.ctxt_per_sec - 100.0).abs() < 1e-9);
+        assert!((r.intr_per_sec - 50.0).abs() < 1e-9);
+        assert!((r.forks_per_sec - 2.0).abs() < 1e-9);
+        // pgpgin/pgpgout are already in KB: 2000 KB delta over 2s = 1000 KB/s.
+        assert!((r.pgpgin_per_sec - 1000.0).abs() < 1e-9);
+        assert!((r.pgpgout_per_sec - 2000.0).abs() < 1e-9);
+        assert!((r.pgmajfault_per_sec - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rate_saturates_on_counter_reset() {
+        let prev = KernelCounters {
+            pgpgin: 5000,
+            ..Default::default()
+        };
+        let cur = KernelCounters::default();
+        let r = rate(&prev, &cur, 1.0);
+        assert!(r.pgpgin_per_sec.abs() < 1e-9);
+        assert!(r.pgpgout_per_sec.abs() < 1e-9);
     }
 }
