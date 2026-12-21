@@ -18,3 +18,10 @@ repos:
         language: system
         files: \.py$
         stages: [pre-commit, pre-merge-commit]
+
+      - id: gourmand
+        name: gourmand check
+        entry: gourmand check
+        language: system
+        pass_filenames: false
+        stages: [pre-commit, pre-merge-commit]
