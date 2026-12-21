@@ -17,13 +17,14 @@ Features are tracked as GitHub issues and built one issue at a time.
 |---|---|
 | `src/` | mtmon binary: CLI + run loop (`main.rs`), views (`ui.rs`), capture (`capture.rs`), samplers (`metrics/`) |
 | `ratatui-graphics/` | graphics library crate (kitty protocol probe/encode/transmit) |
-| `Makefile` | `make install` (defaults to `~/.cargo`, honors `DESTDIR`), `uninstall`, `clean` |
+| `Makefile` | `make install` (defaults to `~/.cargo`, honors `DESTDIR`), `uninstall`, `clean`, `rpm` |
+| `README.md` | user-facing docs: keys, capture, terminal graphics support matrix |
 
 `ratatui-graphics` is a **git submodule**: it lives in its own repository
-(`https://github.com/jfenal/ratatui-graphics`, private, like mtmon), pinned
-at the same path and consumed by mtmon through the path dependency. The split
-was executed on 2026-12-20 (mtmon commit `3e0f835`); the crate's history was
-extracted from this repo. Clone with `git clone --recurse-submodules`, or run
+(`https://github.com/jfenal/ratatui-graphics`), pinned at the same path and
+consumed by mtmon through the path dependency. The split was executed on
+2026-12-20 (mtmon commit `3e0f835`); the crate's history was extracted from this
+repo. Clone with `git clone --recurse-submodules`, or run
 `git submodule update --init` afterwards.
 
 The submodule stays a **workspace member** of mtmon. Do **not** add a
@@ -48,11 +49,13 @@ The split is done; the arrangement to maintain is:
   without mtmon present.
 - Public API changes (`Graphics::{detect,new,draw,clear}`, `Support`) need a
   version bump and an mtmon compatibility check.
-- The crate repo is private, matching mtmon. Never make it public, or
-  create/push/modify repos or issues, without explicit user instruction.
-- When mtmon gets a README (issue #13), document
-  `git clone --recurse-submodules`; any future CI (issue #12) needs
-  `submodule update --init`.
+- Both repos are **public**. The default `GITHUB_TOKEN` cannot read a private
+  sibling submodule, so making either repo private breaks CI. Never change
+  visibility, and never create/push/modify repos or issues, without explicit
+  user instruction.
+- The README (issue #13) documents `git clone --recurse-submodules`; CI
+  (`.github/workflows/ci.yml`) runs `submodule update --init`. Keep both in
+  sync if the submodule layout changes.
 
 ## Crossover rules
 
