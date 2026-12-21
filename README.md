@@ -145,6 +145,22 @@ narrower than 60 characters), so a narrow terminal simply keeps one column.
 | `C` | wide view: one bar per core, all cores on screen |
 | `l` | long-term 1/5/15 minute averages |
 
+### Memory view
+
+| Key | Action |
+|---|---|
+| `H` | show or hide the rolling memory-usage history |
+
+The panel bars `used`, `cache` and `swap` separately. `cache` is buffers + page
+cache + reclaimable slab, the part the kernel hands back on demand: on a
+cache-heavy host `used` alone reads as idle while most of RAM is in fact held
+by page cache.
+
+Paging rates (`read`/`write`, `swapin`/`swapout`, `scan`/`steal`) sit above the
+detail grid, so a panel clipped at the bottom loses gauges rather than the
+numbers that move every sample. The grid runs in two columns when the panel is
+at least 52 characters wide and falls back to the six key gauges below that.
+
 ### Disk groups
 
 ```sh

@@ -125,6 +125,37 @@ check("memory shows paging section", "paging" in t)
 check("paging shows read/write rates", "read" in t and "write" in t and "KB/s" in t)
 check("paging shows scan/steal", "scan" in t and "steal" in t and "pg/s" in t)
 
+
+def row_of(needle, screen):
+    for y, row in enumerate(screen.grid):
+        if needle in "".join(row):
+            return y
+    return -1
+
+
+# Cache is barred separately from used: on a cache-heavy host the two tell
+# opposite stories, and "cache" (lowercase) matches only the bar label.
+check("memory shows a cache bar", "cache" in t)
+
+# At this width the detail grid runs in two columns, so Total and Used share
+# a line.
+check("memory detail grid uses two columns",
+      any("Total" in "".join(r) and "Used" in "".join(r) for r in scr.grid))
+
+# Paging rates precede the grid, so a clipped panel loses gauges, not rates.
+check("paging precedes the detail grid",
+      row_of("paging", scr) < row_of("Total", scr))
+
+# H hides the history graph: dropping its row pulls the used bar up by one.
+check("history graph sits above the used bar",
+      row_of("used  ", scr) - row_of(" memory ", scr) == 2)
+os.write(fd, b"H"); scr.feed(drain(fd, 0.8))
+check("H hides the history graph",
+      row_of("used  ", scr) - row_of(" memory ", scr) == 1)
+os.write(fd, b"H"); scr.feed(drain(fd, 0.8))
+check("H shows the history graph again",
+      row_of("used  ", scr) - row_of(" memory ", scr) == 2)
+
 # digits must not switch panels
 os.write(fd, b"3"); scr.feed(drain(fd, 0.6))
 t = scr.text()

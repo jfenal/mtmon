@@ -428,6 +428,7 @@ fn run(
                 KeyCode::Char('C') => ui.cpu_wide = !ui.cpu_wide,
                 KeyCode::Char('l') => ui.long_avg = !ui.long_avg,
                 KeyCode::Char('m') => ui.toggle_panel(ui::View::Mem),
+                KeyCode::Char('H') => ui.mem_history = !ui.mem_history,
                 KeyCode::Char('M') => ui.toggle_panel(ui::View::Mhz),
                 KeyCode::Char('n') => ui.toggle_panel(ui::View::Net),
                 KeyCode::Char('N') => ui.toggle_panel(ui::View::Nfs),
