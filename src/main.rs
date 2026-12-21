@@ -374,7 +374,7 @@ fn run(
             }
             let panels_before = ui.views();
             match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Char('q') => break,
                 KeyCode::Char('h') | KeyCode::Char('?') => {
                     ui.show_help = true;
                     ui.help_scroll = 0;

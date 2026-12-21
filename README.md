@@ -172,7 +172,8 @@ they can't yank you out of whatever you were looking at.
 | `v` | toggle auto cycling: solo each panel in turn |
 | `+` / `=` | slower sampling (interval x2) |
 | `-` | faster sampling (interval / 2) |
-| `q` / `Esc` | quit (or close the help) |
+| `q` | quit (or close the help) |
+| `Esc` | close the help |
 | `Ctrl-C` | quit |
 
 ## Capture (nmon-compatible CSV)

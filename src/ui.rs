@@ -1253,7 +1253,7 @@ impl Ui {
             ("Up / Down", "scroll help or process list"),
             ("PgUp / PgDn", "scroll process list by page"),
             ("Home / End", "jump to start / end of process list"),
-            ("q / Esc", "quit (or close this help)"),
+            ("q", "quit (or close this help)"),
             ("Ctrl-C", "quit"),
             ("", ""),
             ("-i <secs>", "set sampling interval at startup (0.2-10s)"),
