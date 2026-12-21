@@ -651,11 +651,19 @@ mod tests {
         // 50% of 4 rows fills rows 0 and 1 (counted from the bottom).
         for row in 0..2 {
             let y = 4 - 1 - row;
-            assert_eq!(alpha_at(&buf, 3, 1, y), 255, "filled row {row} must be opaque");
+            assert_eq!(
+                alpha_at(&buf, 3, 1, y),
+                255,
+                "filled row {row} must be opaque"
+            );
         }
         for row in 2..4 {
             let y = 4 - 1 - row;
-            assert_eq!(alpha_at(&buf, 3, 1, y), 0, "empty row {row} must be transparent");
+            assert_eq!(
+                alpha_at(&buf, 3, 1, y),
+                0,
+                "empty row {row} must be transparent"
+            );
         }
         for y in 0..4 {
             assert_eq!(alpha_at(&buf, 3, 2, y), 0, "0% column must be transparent");
