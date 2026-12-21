@@ -126,11 +126,11 @@ fn main() {
 
 -i, --interval <secs>   sample interval in seconds (default 1, range 0.2-10)
 
-views:
+panels (nmon-style stack; keys toggle panels on and off):
   c      cpu          m      memory       M      mhz (per core)
   n      network      N      nfs          d      disks
-  o      disk %busy map (toggle)   G   disk groups (toggle)
-  j      filesystems  p / t  processes    k      kernel
+  o      disk %busy map         G         disk groups
+  j      filesystems  p / t    processes  k      kernel
   g      pixel graphics (kitty protocol)
 
 cpu view:
@@ -153,13 +153,14 @@ quality of life:
   .       hide idle disks (%busy < 1) and processes (%CPU < 0.1)
   space   refresh the screen now
   0       reset the peak values
-  v       toggle auto view cycling (period: --cycle, default 60s)
+  v       toggle auto cycling: solo each panel in turn
+          (period: --cycle, default 60s)
 
 other:
   --graphics         start with pixel graphics when supported
-  --view <name>      start on a view: cpu, mem, mhz, net, nfs, disk,
-                     diskmap, diskgroups, filesystem, proc, kernel
-  --cycle <secs>     auto-advance through all views every N seconds
+  --view <name>      solo a panel at startup: cpu, mem, mhz, net, nfs,
+                     disk, diskmap, diskgroups, filesystem, proc, kernel
+  --cycle <secs>     auto-cycle: solo each panel every N seconds
                      (starts cycling immediately; v toggles)
   + / =  slower sampling (interval x2)
   -      faster sampling (interval /2)
@@ -308,7 +309,7 @@ fn run(
     ui.graphics = gfx_on;
     ui.disk_groups = dgroups.0;
     ui.disk_groups_auto = dgroups.1;
-    set_view(&mut ui, opts.start);
+    ui.solo(opts.start);
     let mut last_draw = Instant::now();
     // Set by `space` (and by the visual toggles below) to redraw immediately
     // instead of waiting for the next sampling interval.
@@ -347,76 +348,63 @@ fn run(
                 }
                 continue;
             }
-            let view_before = ui.view;
+            let panels_before = ui.panels.clone();
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('h') | KeyCode::Char('?') => {
                     ui.show_help = true;
                     ui.help_scroll = 0;
                 }
-                KeyCode::Char('c') => set_view(&mut ui, ui::View::Cpu),
+                // Panel keys toggle panels on and off, nmon style; the stack
+                // always keeps at least one panel.
+                KeyCode::Char('c') => ui.toggle_panel(ui::View::Cpu),
                 KeyCode::Char('C') => ui.cpu_wide = !ui.cpu_wide,
                 KeyCode::Char('l') => ui.long_avg = !ui.long_avg,
-                KeyCode::Char('m') => set_view(&mut ui, ui::View::Mem),
-                KeyCode::Char('M') => set_view(&mut ui, ui::View::Mhz),
-                KeyCode::Char('n') => set_view(&mut ui, ui::View::Net),
-                KeyCode::Char('N') => set_view(&mut ui, ui::View::Nfs),
-                KeyCode::Char('d') => set_view(&mut ui, ui::View::Disk),
-                KeyCode::Char('o') => {
-                    let v = if ui.view == ui::View::Diskmap {
-                        ui::View::Disk
-                    } else {
-                        ui::View::Diskmap
-                    };
-                    set_view(&mut ui, v);
-                }
-                KeyCode::Char('G') => {
-                    let v = if ui.view == ui::View::DiskGroups {
-                        ui::View::Disk
-                    } else {
-                        ui::View::DiskGroups
-                    };
-                    set_view(&mut ui, v);
-                }
-                KeyCode::Char('j') => set_view(&mut ui, ui::View::Filesystem),
-                KeyCode::Char('p') | KeyCode::Char('t') => set_view(&mut ui, ui::View::Proc),
-                KeyCode::Char('k') => set_view(&mut ui, ui::View::Kernel),
-                // digits are panel-local actions, never view switches;
-                // in the process view they are nmon's sort keys
-                KeyCode::Char('1') if ui.view == ui::View::Proc => {
+                KeyCode::Char('m') => ui.toggle_panel(ui::View::Mem),
+                KeyCode::Char('M') => ui.toggle_panel(ui::View::Mhz),
+                KeyCode::Char('n') => ui.toggle_panel(ui::View::Net),
+                KeyCode::Char('N') => ui.toggle_panel(ui::View::Nfs),
+                KeyCode::Char('d') => ui.toggle_panel(ui::View::Disk),
+                KeyCode::Char('o') => ui.toggle_panel(ui::View::Diskmap),
+                KeyCode::Char('G') => ui.toggle_panel(ui::View::DiskGroups),
+                KeyCode::Char('j') => ui.toggle_panel(ui::View::Filesystem),
+                KeyCode::Char('p') | KeyCode::Char('t') => ui.toggle_panel(ui::View::Proc),
+                KeyCode::Char('k') => ui.toggle_panel(ui::View::Kernel),
+                // digits are panel-local actions, never panel toggles;
+                // with the process panel in the stack they are nmon's sort
+                // keys
+                KeyCode::Char('1') if ui.has(ui::View::Proc) => {
                     set_sort(&mut ui, ui::ProcSort::Nice)
                 }
-                KeyCode::Char('3') if ui.view == ui::View::Proc => {
+                KeyCode::Char('3') if ui.has(ui::View::Proc) => {
                     set_sort(&mut ui, ui::ProcSort::Cpu)
                 }
-                KeyCode::Char('4') if ui.view == ui::View::Proc => {
+                KeyCode::Char('4') if ui.has(ui::View::Proc) => {
                     set_sort(&mut ui, ui::ProcSort::Mem)
                 }
-                KeyCode::Char('5') if ui.view == ui::View::Proc => {
-                    set_sort(&mut ui, ui::ProcSort::Io)
-                }
+                KeyCode::Char('5') if ui.has(ui::View::Proc) => set_sort(&mut ui, ui::ProcSort::Io),
                 KeyCode::Char('s') => {
                     let next = ui.sort_mode.next();
                     set_sort(&mut ui, next);
                 }
-                KeyCode::Char('u') if ui.view == ui::View::Proc => {
+                KeyCode::Char('u') if ui.has(ui::View::Proc) => {
                     ui.args_mode = !ui.args_mode;
                     ui.proc_scroll = 0;
                 }
-                KeyCode::Up if ui.view == ui::View::Proc => {
+                KeyCode::Up if ui.has(ui::View::Proc) => {
                     ui.proc_scroll = ui.proc_scroll.saturating_sub(1)
                 }
-                KeyCode::Down if ui.view == ui::View::Proc => {
+                KeyCode::Down if ui.has(ui::View::Proc) => {
                     ui.proc_scroll = ui.proc_scroll.saturating_add(1)
                 }
-                KeyCode::PageUp if ui.view == ui::View::Proc => {
+                KeyCode::PageUp if ui.has(ui::View::Proc) => {
                     ui.proc_scroll = ui.proc_scroll.saturating_sub(ui.proc_rows.max(1))
                 }
-                KeyCode::PageDown if ui.view == ui::View::Proc => {
+                KeyCode::PageDown if ui.has(ui::View::Proc) => {
                     ui.proc_scroll = ui.proc_scroll.saturating_add(ui.proc_rows.max(1))
                 }
-                KeyCode::Home if ui.view == ui::View::Proc => ui.proc_scroll = 0,
-                KeyCode::End if ui.view == ui::View::Proc => ui.proc_scroll = usize::MAX,
+                KeyCode::Home if ui.has(ui::View::Proc) => ui.proc_scroll = 0,
+                KeyCode::End if ui.has(ui::View::Proc) => ui.proc_scroll = usize::MAX,
                 KeyCode::Char('g') => {
                     if gfx.is_some() {
                         gfx_on = !gfx_on;
@@ -452,22 +440,25 @@ fn run(
                 KeyCode::Char('-') => bump_interval(&interval, 0.5),
                 _ => {}
             }
-            // A manual view switch restarts the cycle timer so the choice is
+            // A manual panel toggle restarts the cycle timer so the choice is
             // not immediately replaced by the next auto-advance.
-            if cycling && ui.view != view_before {
+            if cycling && ui.panels != panels_before {
                 next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
             }
         }
-        // Auto view cycling: advance when the period elapses. While the help
-        // screen is up, the cycle stays paused and does not go overdue.
+        // Auto cycling: when the period elapses, solo the panel after the
+        // last one in the stack. Tracking the stack's tail instead of a
+        // separate index means a manual toggle moves the walk along with it.
+        // While the help screen is up, the cycle stays paused and does not go
+        // overdue.
         if cycling {
             if ui.show_help {
                 next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
             } else if let Some(at) = next_cycle_at
                 && Instant::now() >= at
             {
-                let next = ui.view.next();
-                set_view(&mut ui, next);
+                let last = ui.panels.last().copied().unwrap_or(ui::View::Cpu);
+                ui.solo(last.next());
                 next_cycle_at = Some(Instant::now() + Duration::from_millis(cycle_period_ms));
                 force = true;
             }
@@ -488,7 +479,7 @@ fn run(
                 ui.set_capture(cap.as_ref());
                 ui.draw(f, &snap);
             })?;
-            let drew = gfx_on && ui.view == ui::View::Cpu;
+            let drew = gfx_on && ui.has(ui::View::Cpu);
             let rect = ui.graph_rect;
             if drew
                 && let Some(g) = gfx.as_mut()
@@ -520,11 +511,6 @@ fn bump_interval(interval: &AtomicU64, factor: f64) {
         ((cur * factor) as u64).clamp(200, 10_000),
         Ordering::Relaxed,
     );
-}
-
-fn set_view(ui: &mut Ui, view: ui::View) {
-    ui.view = view;
-    ui.proc_scroll = 0;
 }
 
 fn set_sort(ui: &mut Ui, sort: ui::ProcSort) {

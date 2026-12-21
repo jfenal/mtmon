@@ -94,6 +94,28 @@ impl View {
             .expect("View variant missing from ALL");
         Self::ALL[(i + 1) % Self::ALL.len()]
     }
+
+    /// Fixed height the panel stack reserves for this view, in rows (title
+    /// and borders included), measured from what each panel actually draws:
+    /// Cpu = 7-row head + a 3-core window; Mem = 20 content rows + borders;
+    /// Net = 12 fixed rows + the error table this host fills (5). Issue #20
+    /// derives content-aware defaults; a lone panel ignores this and takes
+    /// the whole content area instead.
+    pub fn rows(&self) -> u16 {
+        match self {
+            View::Cpu => 12,
+            View::Mem => 22,
+            View::Mhz => 6,
+            View::Net => 21,
+            View::Nfs => 8,
+            View::Disk => 10,
+            View::Diskmap => 5,
+            View::DiskGroups => 6,
+            View::Filesystem => 8,
+            View::Proc => 10,
+            View::Kernel => 10,
+        }
+    }
 }
 
 /// Sort mode of the process view, mirroring nmon's t-view sort keys.
@@ -239,7 +261,11 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const LABEL: Style = Style::new().fg(Color::Cyan);
 
 pub struct Ui {
-    pub view: View,
+    /// nmon-style vertical stack of enabled panels, in display order. Always
+    /// at least one panel: toggling the last one off is a no-op. The view
+    /// keys (`c m M n N d o G j p t k`) toggle panels; `--view` and the
+    /// auto-cycle solo one panel at a time.
+    pub panels: Vec<View>,
     pub sort_mode: ProcSort,
     /// Process view shows command lines (nmon `u` args-only mode).
     pub args_mode: bool,
@@ -298,7 +324,7 @@ impl Ui {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
         Self {
-            view: View::Cpu,
+            panels: vec![View::Cpu],
             sort_mode: ProcSort::default(),
             args_mode: false,
             proc_scroll: 0,
@@ -339,6 +365,32 @@ impl Ui {
 
     pub fn set_capture(&mut self, cap: Option<&crate::capture::Capture>) {
         self.cap = cap.map(|c| (c.path().to_string(), c.written(), c.total(), c.failed()));
+    }
+
+    /// Whether `view` is currently in the panel stack.
+    pub fn has(&self, view: View) -> bool {
+        self.panels.contains(&view)
+    }
+
+    /// Show only `view`: used by `--view` and by the auto-cycle, which walks
+    /// the panels one at a time for screenshots.
+    pub fn solo(&mut self, view: View) {
+        self.panels = vec![view];
+        self.proc_scroll = 0;
+    }
+
+    /// nmon-style toggle: add `view` to the stack or remove it. The stack
+    /// always keeps at least one panel, so toggling the only panel shown is
+    /// a no-op rather than a blank screen.
+    pub fn toggle_panel(&mut self, view: View) {
+        if self.has(view) {
+            if self.panels.len() > 1 {
+                self.panels.retain(|&v| v != view);
+            }
+        } else {
+            self.panels.push(view);
+        }
+        self.proc_scroll = 0;
     }
 
     pub fn push_history(&mut self, snap: &Option<Snapshot>) {
@@ -388,19 +440,37 @@ impl Ui {
             Constraint::Length(1),
         ])
         .areas(f.area());
-        self.draw_header(f, header, snap);
-        match self.view {
-            View::Cpu => self.draw_cpu(f, content, snap),
-            View::Mem => self.draw_mem(f, content, snap),
-            View::Mhz => self.draw_mhz(f, content, snap),
-            View::Net => self.draw_net(f, content, snap),
-            View::Nfs => self.draw_nfs(f, content, snap),
-            View::Disk => self.draw_disk(f, content, snap),
-            View::Diskmap => self.draw_diskmap(f, content, snap),
-            View::DiskGroups => self.draw_dgroups(f, content, snap),
-            View::Filesystem => self.draw_fs(f, content, snap),
-            View::Proc => self.draw_proc(f, content, snap),
-            View::Kernel => self.draw_kernel(f, content, snap),
+        // Panel stack, nmon style: every enabled panel takes its fixed height
+        // in stack order; panels past the bottom edge are clipped and counted
+        // so the header can flag them. A lone panel takes the whole content
+        // area, so the startup screen and --view/--cycle output look exactly
+        // like the old single view.
+        let mut hidden = 0usize;
+        let mut stack: Vec<(View, u16)> = Vec::with_capacity(self.panels.len());
+        let mut used = 0u16;
+        for &view in &self.panels {
+            if self.panels.len() == 1 {
+                stack.push((view, content.height));
+                break;
+            }
+            let h = view.rows();
+            if used + h > content.height {
+                hidden += 1;
+            } else {
+                stack.push((view, h));
+                used += h;
+            }
+        }
+        self.draw_header(f, header, snap, hidden);
+        if !self.has(View::Cpu) {
+            // No CPU panel drawn this frame: drop the stale pixel-graph
+            // anchor so the overlay never lands on the wrong panel.
+            self.graph_rect = Rect::default();
+        }
+        let mut y = content.y;
+        for (view, h) in stack {
+            self.draw_panel(f, view, Rect::new(content.x, y, content.width, h), snap);
+            y += h;
         }
         self.draw_footer(f, footer);
         if self.show_help {
@@ -411,7 +481,24 @@ impl Ui {
         }
     }
 
-    fn draw_header(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>) {
+    /// Dispatch one panel of the stack to its draw function.
+    fn draw_panel(&mut self, f: &mut Frame, view: View, area: Rect, snap: &Option<Snapshot>) {
+        match view {
+            View::Cpu => self.draw_cpu(f, area, snap),
+            View::Mem => self.draw_mem(f, area, snap),
+            View::Mhz => self.draw_mhz(f, area, snap),
+            View::Net => self.draw_net(f, area, snap),
+            View::Nfs => self.draw_nfs(f, area, snap),
+            View::Disk => self.draw_disk(f, area, snap),
+            View::Diskmap => self.draw_diskmap(f, area, snap),
+            View::DiskGroups => self.draw_dgroups(f, area, snap),
+            View::Filesystem => self.draw_fs(f, area, snap),
+            View::Proc => self.draw_proc(f, area, snap),
+            View::Kernel => self.draw_kernel(f, area, snap),
+        }
+    }
+
+    fn draw_header(&self, f: &mut Frame, area: Rect, snap: &Option<Snapshot>, hidden: usize) {
         let (up, load) = match snap {
             Some(s) => (
                 fmt_dur(s.uptime_secs),
@@ -419,21 +506,54 @@ impl Ui {
             ),
             None => ("-".to_string(), "-".to_string()),
         };
-        let iv = self.interval.load(Ordering::Relaxed) as f64 / 1000.0;
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" {} ", self.host),
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("up {up}  "), DIM),
-            Span::styled(format!("load {load}  "), DIM),
-            Span::styled(format!("interval {iv:.1}s  "), DIM),
-            Span::styled(
-                format!("{} ", self.view.name()),
+        let iv = format!(
+            "{:.1}",
+            self.interval.load(Ordering::Relaxed) as f64 / 1000.0
+        );
+        // Breadcrumb: the enabled panels in stack order; panels clipped by
+        // the bottom edge are counted (`▼N`) instead of drawn, the way nmon
+        // warns when its stack runs out of rows.
+        let mut breadcrumb: String = self
+            .panels
+            .iter()
+            .map(|v| v.name())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if hidden > 0 {
+            breadcrumb.push_str(&format!(" ▼{hidden}"));
+        }
+        // Width budget: " host " + "up ..  " + "load ..  " + "interval ..s  "
+        // + "{breadcrumb} " adds 27 chars of chrome around the variable parts.
+        let used: usize = self.host.chars().count()
+            + up.chars().count()
+            + load.chars().count()
+            + iv.chars().count()
+            + breadcrumb.chars().count()
+            + 27;
+        if used <= area.width as usize {
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" {} ", self.host),
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("up {up}  "), DIM),
+                Span::styled(format!("load {load}  "), DIM),
+                Span::styled(format!("interval {iv}s  "), DIM),
+                Span::styled(
+                    format!("{breadcrumb} "),
+                    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            f.render_widget(Paragraph::new(line), area);
+        } else {
+            // Narrow terminal: the chrome would push the breadcrumb off the
+            // right edge, so show the breadcrumb alone.
+            let line = Line::from(Span::styled(
+                format!(" {breadcrumb} "),
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        f.render_widget(Paragraph::new(line), area);
+            ));
+            f.render_widget(Paragraph::new(line), area);
+        }
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
@@ -458,32 +578,35 @@ impl Ui {
 
     fn draw_help(&mut self, f: &mut Frame) {
         const KEYS: [(&str, &str); 35] = [
-            ("c", "cpu view"),
+            ("c", "toggle the cpu panel"),
             ("C", "cpu wide view: one bar per core, all cores on screen"),
-            ("l", "long-term 1/5/15 minute cpu averages (cpu view)"),
-            ("m", "memory view"),
-            ("M", "per-core MHz view"),
-            ("n", "network view"),
-            ("N", "nfs view (client/server operations)"),
-            ("d", "disk view"),
-            ("o", "disk %busy map (toggle)"),
-            ("G", "disk groups (needs -g <file> or -g auto)"),
-            ("j", "filesystem view"),
-            ("p / t", "process view"),
-            ("k", "kernel view"),
+            ("l", "long-term 1/5/15 minute cpu averages (cpu panel)"),
+            ("m", "toggle the memory panel"),
+            ("M", "toggle the per-core MHz panel"),
+            ("n", "toggle the network panel"),
+            ("N", "toggle the nfs panel"),
+            ("d", "toggle the disk panel"),
+            ("o", "toggle the disk %busy map"),
+            ("G", "toggle disk groups (needs -g <file> or -g auto)"),
+            ("j", "toggle the filesystem panel"),
+            ("p / t", "toggle the process panel"),
+            ("k", "toggle the kernel panel"),
             ("s", "cycle process sort: nice, cpu, memory, i-o"),
             (
                 "1 3 4 5",
-                "sort processes: nice, cpu, memory, i-o (process view)",
+                "sort processes: nice, cpu, memory, i-o (process panel)",
             ),
-            ("u", "show command lines instead of columns (process view)"),
+            ("u", "show command lines instead of columns (process panel)"),
             ("g", "toggle pixel graphics (kitty protocol)"),
             ("b", "monochrome: strip colours (calmer on slow links)"),
             ("B", "toggle panel borders"),
             (".", "hide idle disks and processes"),
             ("space", "refresh the screen now"),
             ("0", "reset the peak values"),
-            ("v", "toggle auto view cycling (default period 60s)"),
+            (
+                "v",
+                "toggle auto cycling: solo each panel in turn (default 60s)",
+            ),
             ("+ / =", "slower sampling (interval x2)"),
             ("-", "faster sampling (interval /2)"),
             ("h / ?", "toggle this help"),
@@ -494,8 +617,8 @@ impl Ui {
             ("Ctrl-C", "quit"),
             ("", ""),
             ("-i <secs>", "set sampling interval at startup (0.2-10s)"),
-            ("--view <name>", "start on a chosen view"),
-            ("--cycle <secs>", "auto-advance views every N seconds"),
+            ("--view <name>", "solo a panel at startup"),
+            ("--cycle <secs>", "auto-cycle: solo one panel at a time"),
         ];
 
         let key_w = KEYS.iter().map(|(k, _)| k.len()).max().unwrap_or(8);
@@ -1860,5 +1983,37 @@ mod tests {
             v = v.next();
         }
         assert_eq!(v, View::Cpu);
+    }
+
+    /// The stack keeps at least one panel: toggling adds in stack order,
+    /// removing frees the panel, and toggling the only panel shown is a
+    /// no-op rather than a blank screen.
+    #[test]
+    fn panel_stack_toggle_solo_and_minimum() {
+        let mut ui = Ui::new(Arc::new(AtomicU64::new(1000)));
+        assert_eq!(ui.panels, vec![View::Cpu]);
+
+        ui.toggle_panel(View::Mem);
+        assert_eq!(ui.panels, vec![View::Cpu, View::Mem]);
+        ui.toggle_panel(View::Cpu);
+        assert_eq!(ui.panels, vec![View::Mem]);
+
+        // The last panel cannot be toggled off.
+        ui.toggle_panel(View::Mem);
+        assert_eq!(ui.panels, vec![View::Mem]);
+
+        ui.solo(View::Kernel);
+        assert_eq!(ui.panels, vec![View::Kernel]);
+        assert!(ui.has(View::Kernel));
+        assert!(!ui.has(View::Cpu));
+    }
+
+    /// Every panel reserves a positive fixed height, so the stack layout
+    /// never renders a zero-row panel.
+    #[test]
+    fn every_view_has_a_stack_height() {
+        for v in View::ALL {
+            assert!(v.rows() >= 4, "{v:?} has rows() == {}", v.rows());
+        }
     }
 }
