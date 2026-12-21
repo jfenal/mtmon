@@ -109,7 +109,10 @@ mod tests {
 
     #[test]
     fn rate_saturates_on_counter_reset() {
-        let prev = KernelCounters { pgpgin: 5000, ..Default::default() };
+        let prev = KernelCounters {
+            pgpgin: 5000,
+            ..Default::default()
+        };
         let cur = KernelCounters::default();
         let r = rate(&prev, &cur, 1.0);
         assert!(r.pgpgin_per_sec.abs() < 1e-9);
